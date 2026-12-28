@@ -1,10 +1,13 @@
 //! Multiplexed logical streams and datagrams over a single TCP connection.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -76,11 +79,44 @@ struct Inner {
     bi_recv: Mutex<Option<mpsc::Receiver<StreamEvent>>>,
     accept_tx: mpsc::Sender<TcpRecvStream>,
     accept_rx: AsyncMutex<mpsc::Receiver<TcpRecvStream>>,
+    datagram_send_tx: mpsc::Sender<Bytes>,
     datagram_tx: mpsc::Sender<Bytes>,
     datagram_rx: AsyncMutex<mpsc::Receiver<Bytes>>,
     streams: AsyncMutex<HashMap<u32, IncomingStream>>,
     closed_tx: watch::Sender<Option<CloseInfo>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// The synchronous result of enqueueing an outbound datagram; awaiting it returns that result.
+pub struct QueuedDatagram {
+    result: Option<io::Result<()>>,
+}
+
+impl QueuedDatagram {
+    fn new(result: io::Result<()>) -> Self {
+        Self {
+            result: Some(result),
+        }
+    }
+
+    pub fn into_result(mut self) -> io::Result<()> {
+        self.result.take().unwrap_or_else(already_completed)
+    }
+}
+
+impl Future for QueuedDatagram {
+    type Output = io::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(self.result.take().unwrap_or_else(already_completed))
+    }
+}
+
+fn already_completed() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "datagram enqueue result was already consumed",
+    ))
 }
 
 impl Inner {
@@ -269,6 +305,7 @@ impl TcpMuxConnection {
     pub fn from_stream(stream: TcpStream) -> Self {
         let (reader, writer) = stream.into_split();
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE);
+        let (datagram_send_tx, mut datagram_send_rx) = mpsc::channel(DATAGRAM_QUEUE);
         let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_QUEUE);
         let (bi_tx, bi_rx) = mpsc::channel(STREAM_QUEUE);
         let mut streams = HashMap::new();
@@ -289,6 +326,7 @@ impl TcpMuxConnection {
             bi_recv: Mutex::new(Some(bi_rx)),
             accept_tx,
             accept_rx: AsyncMutex::new(accept_rx),
+            datagram_send_tx,
             datagram_tx,
             datagram_rx: AsyncMutex::new(datagram_rx),
             streams: AsyncMutex::new(streams),
@@ -300,6 +338,33 @@ impl TcpMuxConnection {
         let read_task = tokio::spawn(async move {
             if let Err(error) = read_loop(reader, &read_inner).await {
                 read_inner.fail(error);
+            }
+        });
+
+        let datagram_inner = inner.clone();
+        let datagram_task = tokio::spawn(async move {
+            let mut closed = datagram_inner.closed_tx.subscribe();
+            loop {
+                tokio::select! {
+                    datagram = datagram_send_rx.recv() => match datagram {
+                        Some(payload) => {
+                            if let Err(error) = datagram_inner.send_frame(Frame {
+                                stream_id: 0,
+                                kind: Kind::Datagram,
+                                payload,
+                            }).await {
+                                datagram_inner.fail(error);
+                                return;
+                            }
+                        }
+                        None => return,
+                    },
+                    result = closed.changed() => {
+                        if result.is_err() || datagram_inner.closed_error().is_some() {
+                            return;
+                        }
+                    }
+                }
             }
         });
 
@@ -331,7 +396,7 @@ impl TcpMuxConnection {
                 }
             }
         });
-        inner.install_tasks(vec![read_task, heartbeat_task]);
+        inner.install_tasks(vec![read_task, datagram_task, heartbeat_task]);
 
         Self { inner }
     }
@@ -414,18 +479,29 @@ impl TcpMuxConnection {
         }
     }
 
-    /// Sends a non-empty datagram. Empty DATAGRAM frames are reserved for heartbeats.
-    pub async fn send_datagram(&self, bytes: Bytes) -> io::Result<()> {
-        if bytes.is_empty() {
-            return Err(invalid_input("empty datagrams are reserved for heartbeats"));
-        }
-        self.inner
-            .send_frame(Frame {
-                stream_id: 0,
-                kind: Kind::Datagram,
-                payload: bytes,
+    /// Enqueues a non-empty datagram synchronously. Awaiting the result remains supported.
+    pub fn send_datagram(&self, bytes: Bytes) -> QueuedDatagram {
+        let result = if bytes.is_empty() {
+            Err(invalid_input("empty datagrams are reserved for heartbeats"))
+        } else if bytes.len() > MAX_FRAME_PAYLOAD {
+            Err(invalid_input("frame payload exceeds 64 KiB"))
+        } else if let Some(error) = self.inner.closed_error() {
+            Err(error)
+        } else {
+            self.inner.datagram_send_tx.try_send(bytes).map_err(|error| {
+                match error {
+                    mpsc::error::TrySendError::Full(_) => {
+                        io::Error::new(io::ErrorKind::WouldBlock, "datagram send queue is full")
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        self.inner.closed_error().unwrap_or_else(|| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "datagram send queue closed")
+                        })
+                    }
+                }
             })
-            .await
+        };
+        QueuedDatagram::new(result)
     }
 
     pub async fn recv_datagram(&self) -> io::Result<Bytes> {

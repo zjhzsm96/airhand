@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ impl Clone for LinkConn {
 
 /// Errors returned by connection-level operations.
 #[derive(Debug, Error)]
-pub enum LinkConnError {
+pub enum LinkError {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -36,6 +37,8 @@ pub enum LinkConnError {
     #[error(transparent)]
     QuicDatagram(#[from] SendDatagramError),
 }
+
+pub type LinkConnError = LinkError;
 
 impl LinkConn {
     pub async fn open_bi(&self) -> Result<(LinkSend, LinkRecv), LinkConnError> {
@@ -75,10 +78,10 @@ impl LinkConn {
         }
     }
 
-    pub async fn send_datagram(&self, bytes: Bytes) -> Result<(), LinkConnError> {
+    pub fn send_datagram(&self, data: Bytes) -> Result<(), LinkError> {
         match self {
-            Self::Quic(conn) => conn.send_datagram(bytes)?,
-            Self::Tcp(conn) => conn.send_datagram(bytes).await?,
+            Self::Quic(conn) => conn.send_datagram(data)?,
+            Self::Tcp(conn) => conn.send_datagram(data).into_result()?,
         }
         Ok(())
     }
@@ -98,10 +101,12 @@ impl LinkConn {
         }
     }
 
-    pub async fn read_datagram(&self) -> Result<Bytes, LinkConnError> {
-        match self {
-            Self::Quic(conn) => Ok(conn.read_datagram().await?),
-            Self::Tcp(conn) => Ok(conn.recv_datagram().await?),
+    pub fn read_datagram(&self) -> impl Future<Output = Result<Bytes, LinkConnError>> + '_ {
+        async move {
+            match self {
+                Self::Quic(conn) => Ok(conn.read_datagram().await?),
+                Self::Tcp(conn) => Ok(conn.recv_datagram().await?),
+            }
         }
     }
 
