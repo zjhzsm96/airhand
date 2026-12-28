@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use quinn::{
@@ -9,6 +11,7 @@ use quinn::{
     StoppedError, VarInt, WriteError,
 };
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::tcp_mux::{TcpMuxConnection, TcpRecvStream, TcpSendStream};
 
@@ -198,10 +201,10 @@ impl LinkSend {
         Ok(())
     }
 
-    pub async fn finish(&mut self) -> Result<(), LinkSendError> {
+    pub fn finish(&mut self) -> Result<(), LinkSendError> {
         match self {
             Self::Quic(send) => send.finish()?,
-            Self::Tcp(send) => send.finish().await?,
+            Self::Tcp(send) => send.finish_now()?,
         }
         Ok(())
     }
@@ -229,10 +232,56 @@ impl LinkSend {
     }
 }
 
+impl AsyncWrite for LinkSend {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.as_mut().get_mut() {
+            Self::Quic(send) => AsyncWrite::poll_write(Pin::new(send), cx, buffer),
+            Self::Tcp(send) => AsyncWrite::poll_write(Pin::new(send), cx, buffer),
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Quic(send) => AsyncWrite::poll_flush(Pin::new(send), cx),
+            Self::Tcp(send) => AsyncWrite::poll_flush(Pin::new(send), cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Quic(send) => AsyncWrite::poll_shutdown(Pin::new(send), cx),
+            Self::Tcp(send) => AsyncWrite::poll_shutdown(Pin::new(send), cx),
+        }
+    }
+}
+
 /// A stream's receiving half.
 pub enum LinkRecv {
     Quic(quinn::RecvStream),
     Tcp(TcpRecvStream),
+}
+
+impl AsyncRead for LinkRecv {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Quic(recv) => Pin::new(recv).poll_read(cx, buffer),
+            Self::Tcp(recv) => Pin::new(recv).poll_read(cx, buffer),
+        }
+    }
 }
 
 /// Errors returned by receiving operations.

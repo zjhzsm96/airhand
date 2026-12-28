@@ -6,11 +6,11 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
@@ -54,6 +54,11 @@ struct Frame {
     payload: Bytes,
 }
 
+enum Outbound {
+    Frame(Frame, Option<tokio::sync::oneshot::Sender<io::Result<()>>>),
+    Barrier(tokio::sync::oneshot::Sender<io::Result<()>>),
+}
+
 #[derive(Clone)]
 struct CloseInfo {
     kind: io::ErrorKind,
@@ -74,6 +79,7 @@ struct IncomingStream {
 
 struct Inner {
     writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+    outbound_tx: mpsc::UnboundedSender<Outbound>,
     next_stream_id: AtomicU32,
     bi_opened: AtomicBool,
     bi_recv: Mutex<Option<mpsc::Receiver<StreamEvent>>>,
@@ -305,6 +311,7 @@ impl TcpMuxConnection {
     pub fn from_stream(stream: TcpStream) -> Self {
         let (reader, writer) = stream.into_split();
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE);
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
         let (datagram_send_tx, mut datagram_send_rx) = mpsc::channel(DATAGRAM_QUEUE);
         let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_QUEUE);
         let (bi_tx, bi_rx) = mpsc::channel(STREAM_QUEUE);
@@ -321,6 +328,7 @@ impl TcpMuxConnection {
         let (closed_tx, _) = watch::channel(None);
         let inner = Arc::new(Inner {
             writer: Arc::new(AsyncMutex::new(writer)),
+            outbound_tx,
             next_stream_id: AtomicU32::new(1),
             bi_opened: AtomicBool::new(false),
             bi_recv: Mutex::new(Some(bi_rx)),
@@ -338,6 +346,29 @@ impl TcpMuxConnection {
         let read_task = tokio::spawn(async move {
             if let Err(error) = read_loop(reader, &read_inner).await {
                 read_inner.fail(error);
+            }
+        });
+
+        let outbound_inner = inner.clone();
+        let outbound_task = tokio::spawn(async move {
+            while let Some(outbound) = outbound_rx.recv().await {
+                match outbound {
+                    Outbound::Frame(frame, ack) => {
+                        if let Err(error) = outbound_inner.send_frame(frame).await {
+                            if let Some(ack) = ack {
+                                let _ = ack.send(Err(clone_io_error(&error)));
+                            }
+                            outbound_inner.fail(error);
+                            return;
+                        }
+                        if let Some(ack) = ack {
+                            let _ = ack.send(Ok(()));
+                        }
+                    }
+                    Outbound::Barrier(ack) => {
+                        let _ = ack.send(Ok(()));
+                    }
+                }
             }
         });
 
@@ -396,7 +427,7 @@ impl TcpMuxConnection {
                 }
             }
         });
-        inner.install_tasks(vec![read_task, datagram_task, heartbeat_task]);
+        inner.install_tasks(vec![read_task, outbound_task, datagram_task, heartbeat_task]);
 
         Self { inner }
     }
@@ -544,6 +575,9 @@ pub struct TcpSendStream {
     inner: Arc<Inner>,
     written: u64,
     finished: bool,
+    flush_rx: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+    shutdown_rx: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+    shutdown_complete: bool,
 }
 
 impl TcpSendStream {
@@ -553,6 +587,9 @@ impl TcpSendStream {
             inner,
             written: 0,
             finished: false,
+            flush_rx: None,
+            shutdown_rx: None,
+            shutdown_complete: false,
         }
     }
 
@@ -571,8 +608,7 @@ impl TcpSendStream {
             .ok_or_else(|| invalid_input("stream exceeds 64 MiB"))?;
         self.written = new_total;
         for chunk in bytes.chunks(MAX_FRAME_PAYLOAD) {
-            self.inner
-                .send_frame(Frame {
+            self.send_frame(Frame {
                     stream_id: self.stream_id,
                     kind: Kind::Data,
                     payload: Bytes::copy_from_slice(chunk),
@@ -587,13 +623,153 @@ impl TcpSendStream {
             return Ok(());
         }
         self.finished = true;
-        self.inner
-            .send_frame(Frame {
+        self.send_frame(Frame {
                 stream_id: self.stream_id,
                 kind: Kind::Fin,
                 payload: Bytes::new(),
             })
-            .await
+            .await?;
+        self.shutdown_complete = true;
+        Ok(())
+    }
+
+    pub(crate) fn finish_now(&mut self) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.enqueue_frame(Frame {
+            stream_id: self.stream_id,
+            kind: Kind::Fin,
+            payload: Bytes::new(),
+        })
+    }
+
+    async fn send_frame(&self, frame: Frame) -> io::Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inner
+            .outbound_tx
+            .send(Outbound::Frame(frame, Some(tx)))
+            .map_err(|_| self.inner.closed_error().unwrap_or_else(outbound_closed))?;
+        rx.await
+            .unwrap_or_else(|_| Err(self.inner.closed_error().unwrap_or_else(outbound_closed)))
+    }
+
+    fn enqueue_frame(&self, frame: Frame) -> io::Result<()> {
+        if let Some(error) = self.inner.closed_error() {
+            return Err(error);
+        }
+        self.inner
+            .outbound_tx
+            .send(Outbound::Frame(frame, None))
+            .map_err(|_| self.inner.closed_error().unwrap_or_else(outbound_closed))
+    }
+}
+
+impl AsyncWrite for TcpSendStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if this.finished {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream is finished",
+            )));
+        }
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let remaining = (MAX_STREAM_BYTES - this.written) as usize;
+        if remaining == 0 {
+            return Poll::Ready(Err(invalid_input("stream exceeds 64 MiB")));
+        }
+        let count = buffer.len().min(MAX_FRAME_PAYLOAD).min(remaining);
+        let frame = Frame {
+            stream_id: this.stream_id,
+            kind: Kind::Data,
+            payload: Bytes::copy_from_slice(&buffer[..count]),
+        };
+        match this.enqueue_frame(frame) {
+            Ok(()) => {
+                this.written += count as u64;
+                Poll::Ready(Ok(count))
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if let Some(error) = this.inner.closed_error() {
+            return Poll::Ready(Err(error));
+        }
+        if this.flush_rx.is_none() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if let Err(error) = this.inner.outbound_tx.send(Outbound::Barrier(tx)) {
+                return Poll::Ready(Err(this.inner.closed_error().unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, error.to_string())
+                })));
+            }
+            this.flush_rx = Some(rx);
+        }
+        let result = match this.flush_rx.as_mut() {
+            Some(rx) => poll_ack(rx, cx),
+            None => Poll::Ready(Ok(())),
+        };
+        if result.is_ready() {
+            this.flush_rx = None;
+        }
+        result
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if this.shutdown_complete {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(error) = this.inner.closed_error() {
+            return Poll::Ready(Err(error));
+        }
+        if this.shutdown_rx.is_none() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let outbound = if this.finished {
+                Outbound::Barrier(tx)
+            } else {
+                this.finished = true;
+                Outbound::Frame(
+                    Frame {
+                        stream_id: this.stream_id,
+                        kind: Kind::Fin,
+                        payload: Bytes::new(),
+                    },
+                    Some(tx),
+                )
+            };
+            if let Err(error) = this.inner.outbound_tx.send(outbound) {
+                return Poll::Ready(Err(this.inner.closed_error().unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, error.to_string())
+                })));
+            }
+            this.shutdown_rx = Some(rx);
+        }
+        let result = match this.shutdown_rx.as_mut() {
+            Some(rx) => poll_ack(rx, cx),
+            None => Poll::Ready(Ok(())),
+        };
+        if let Poll::Ready(Ok(())) = &result {
+            this.shutdown_complete = true;
+            this.shutdown_rx = None;
+        }
+        result
     }
 }
 
@@ -603,27 +779,12 @@ impl Drop for TcpSendStream {
             return;
         }
         self.finished = true;
-        let inner = self.inner.clone();
-        let stream_id = self.stream_id;
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    if let Err(error) = inner
-                        .send_frame(Frame {
-                            stream_id,
-                            kind: Kind::Fin,
-                            payload: Bytes::new(),
-                        })
-                        .await
-                    {
-                        inner.fail(error);
-                    }
-                });
-            }
-            Err(error) => self.inner.fail(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!("cannot send stream FIN without a Tokio runtime: {error}"),
-            )),
+        if let Err(error) = self.enqueue_frame(Frame {
+            stream_id: self.stream_id,
+            kind: Kind::Fin,
+            payload: Bytes::new(),
+        }) {
+            self.inner.fail(error);
         }
     }
 }
@@ -714,6 +875,59 @@ impl TcpRecvStream {
     }
 }
 
+impl AsyncRead for TcpRecvStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if buffer.remaining() == 0 || this.finished {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(error) = closed_error(&this.closed) {
+            return Poll::Ready(Err(error));
+        }
+        loop {
+            if !this.current.is_empty() {
+                let count = buffer.remaining().min(this.current.len());
+                buffer.put_slice(&this.current[..count]);
+                this.current.advance(count);
+                return Poll::Ready(Ok(()));
+            }
+            match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(StreamEvent::Data(bytes))) => this.current = bytes,
+                Poll::Ready(Some(StreamEvent::Fin)) => {
+                    this.finished = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(closed_error(&this.closed).unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")
+                    })));
+                }
+                Poll::Pending => {
+                    let mut changed = Box::pin(this.closed.changed());
+                    let result = changed.as_mut().poll(cx);
+                    drop(changed);
+                    if let Poll::Ready(result) = result {
+                        let error = closed_error(&this.closed).unwrap_or_else(|| {
+                            let message = if result.is_err() {
+                                "connection closed"
+                            } else {
+                                "connection terminated"
+                            };
+                            io::Error::new(io::ErrorKind::ConnectionAborted, message)
+                        });
+                        return Poll::Ready(Err(error));
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
 async fn read_loop(mut reader: OwnedReadHalf, inner: &Arc<Inner>) -> io::Result<()> {
     loop {
         inner.dispatch(read_frame(&mut reader).await?).await?;
@@ -751,6 +965,23 @@ fn closed_error(closed: &watch::Receiver<Option<CloseInfo>>) -> Option<io::Error
         .borrow()
         .as_ref()
         .map(|info| io::Error::new(info.kind, info.message.clone()))
+}
+
+fn poll_ack(
+    rx: &mut tokio::sync::oneshot::Receiver<io::Result<()>>,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    Pin::new(rx).poll(cx).map(|result| {
+        result.unwrap_or_else(|_| Err(outbound_closed()))
+    })
+}
+
+fn clone_io_error(error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), error.to_string())
+}
+
+fn outbound_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "outbound frame task closed")
 }
 
 fn invalid_data(message: &'static str) -> io::Error {
