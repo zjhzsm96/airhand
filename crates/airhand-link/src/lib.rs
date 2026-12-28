@@ -63,6 +63,8 @@ pub mod secure;
 pub mod tasks;
 #[cfg(feature = "client")]
 pub mod transport;
+#[cfg(feature = "client")]
+pub mod tcp_mux;
 pub mod udp;
 pub mod wire;
 
