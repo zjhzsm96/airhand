@@ -46,6 +46,8 @@ pub mod host;
 #[cfg(feature = "client")]
 pub mod lanes;
 #[cfg(feature = "client")]
+pub mod link_conn;
+#[cfg(feature = "client")]
 pub mod merge;
 #[cfg(feature = "client")]
 pub mod net;
