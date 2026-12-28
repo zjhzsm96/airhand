@@ -7,11 +7,10 @@ import { localScreen } from "./local-screen";
 import { OS } from "./platform";
 import { RemoteSession, type DesktopMode } from "./session";
 import { emptyDraft, isDesktop, selectedRelay, store, type Session } from "./store";
-import type { TerminalSession } from "./terminal";
 
 export { fmtCode } from "./devices";
 
-/** 终端模块还在加载时也允许取消。每次尝试有独立标识，旧结果不能覆盖新草稿。 */
+/** 每次尝试有独立标识，旧结果不能覆盖新草稿。 */
 type Pending = { session?: Session };
 let pending: Pending | null = null;
 
@@ -94,40 +93,6 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   s.onDisplaySettingsChange = (patch) => setDevices(devices.patchDevice(store.get().devices, s, patch));
 }
 
-/**
- * 在控制码为 `code` 的电脑上开一个远程终端（不传画面，见 terminal.ts），在主页上显示进度和错误，连上后打开一个终端标签。
- * 同一台电脑可以开好几个终端（每个标签一个）
- */
-export async function openTerminal(code: string, opts: OpenOptions = {}): Promise<void> {
-  const target = targetFor(opts);
-  if (!target) return;
-  const st = store.get();
-  if (st.draft.busy) return;
-  if (st.view !== "home") store.setView("home");
-  store.patchDraft({ code, pairing: opts.pairing ?? "", busy: true, error: null, mode: "terminal" });
-  // 和桌面会话一样：我的设备里有的带着上次的重连凭证、只认记着的对方公钥
-  const saved = st.devices.find((d) => devices.sameDevice(d, { server: target.server, code }));
-  // 终端（xterm.js）用到时才加载：不开终端的不用多下载它
-  const attempt: Pending = {};
-  pending = attempt;
-  let s: TerminalSession;
-  try {
-    const { TerminalSession } = await import("./terminal");
-    if (pending !== attempt) return;
-    s = new TerminalSession(target, code, saved, opts.pairing);
-    attempt.session = s;
-    await s.open();
-  } catch (e) {
-    if (pending === attempt) failConnect(e);
-    return;
-  }
-  if (pending !== attempt) return;
-  pending = null;
-  store.add(s);
-  if (s.sid !== null) rememberTerminal(s);
-  s.onConnected = rememberTerminal;
-}
-
 function failConnect(e: unknown) {
   const error = toProblem(e);
   pending?.session?.dispose();
@@ -154,8 +119,7 @@ export function closeTab(view: string) {
 export function reopenLast() {
   const r = store.get().recent[0];
   if (!r) return;
-  if (r.settings && r.mode !== "terminal") void openSession(r.code, r.settings, { server: r.server, mode: r.mode, extension: r.extension });
-  else void openTerminal(r.code, { server: r.server });
+  void openSession(r.code, r.settings, { server: r.server, mode: r.mode, extension: r.extension });
 }
 
 // ── 本机 ──
@@ -223,20 +187,6 @@ export function rememberSession(s: RemoteSession) {
     hostKey: s.hostKey,
     mouse: s.mode === "desktop" ? s.mouseMode : undefined,
     swapCtrlCommand: s.swapCtrlCommand,
-  };
-  setDevices(devices.remember(store.get().devices, seen, Date.now()));
-}
-
-/** 终端连上了：同样记下这台电脑（画质、鼠标模式这些桌面的偏好不动） */
-function rememberTerminal(s: TerminalSession) {
-  const seen = {
-    server: s.server,
-    code: s.code,
-    name: s.hostName,
-    os: s.hostOs,
-    resume: s.resumeToken,
-    quality: null,
-    hostKey: s.hostKey,
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }

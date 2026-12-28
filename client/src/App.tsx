@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { GridView } from "./components/GridView";
 import { HomeView } from "./components/HomeView";
@@ -17,9 +17,6 @@ import { isDesktop, observeServer, store, useStore } from "./lib/store";
 import { watchVisibility } from "./lib/visibility";
 
 markPlatform();
-
-/** 远程终端的标签页（和 xterm.js 一起用到时才加载，见 lib/actions.ts 的 openTerminal） */
-const TerminalView = lazy(() => import("./components/TerminalView").then((m) => ({ default: m.TerminalView })));
 
 export function App() {
   // 语言切换时整个界面重新渲染
@@ -154,10 +151,6 @@ function Main() {
             <SettingsView />
           ) : view === "grid" && sessions.some(isDesktop) ? (
             <GridView />
-          ) : active?.kind === "terminal" ? (
-            <Suspense fallback={null}>
-              <TerminalView key={active.id} s={active} />
-            </Suspense>
           ) : active ? (
             <SessionView key={active.id} s={active} />
           ) : (

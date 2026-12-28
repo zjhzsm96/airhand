@@ -81,11 +81,10 @@ export function noticeText(n: SessionNotice, platform: Platform | null = null): 
   return t(`notice.${kind}` as const, params);
 }
 
-/** 会话现在的状态（标签的提示、多屏总览、全屏时的切换菜单）：连着时是帧率和延迟（终端只有延迟） */
+/** 会话现在的状态（标签的提示、多屏总览、全屏时的切换菜单） */
 export function sessionStateText(s: Session): string {
   switch (s.state) {
     case "live": {
-      if (s.kind === "terminal") return `${t("terminal.label")} · ${s.rttMs != null ? Math.round(s.rttMs) : "—"} ms`;
       return `${Math.round(s.stats.fps)} fps · ${s.stats.rttMs != null ? Math.round(s.stats.rttMs) : "—"} ms`;
     }
     case "reconnecting":

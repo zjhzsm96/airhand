@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import {
-  forgetDevice, openSession, openTerminal, renameDevice, resetDraft, restoreDevice, setAutoHostMute, setAutoPrivacy,
+  forgetDevice, openSession, renameDevice, resetDraft, restoreDevice, setAutoHostMute, setAutoPrivacy,
 } from "../lib/actions";
 import { api, type DevicePresence, type SavedDevice } from "../lib/api";
 import { bestCodec } from "../lib/codec";
@@ -14,7 +14,7 @@ import { ToggleRow } from "./SettingsView";
 import devicesIllustration from "./devices.svg";
 import {
   IconAndroid, IconApple, IconAppWindow, IconExtension, IconEye, IconHistory, IconLayers, IconLinux, IconMonitor,
-  IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTerminal, IconTrash, IconVolumeOff, IconWindows,
+  IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTrash, IconVolumeOff, IconWindows,
 } from "./Icons";
 
 const DEVICE_ICONS = {
@@ -97,8 +97,7 @@ export function DeviceList() {
             <DeviceItem key={`${d.server}/${d.code}`} device={d} online={presence.get(d.code)}
               session={desktops.get(d.code)} disabled={disabled} videoReady={!!codec}
               onOpen={(mode) => {
-                if (mode === "terminal") void openTerminal(d.code);
-                else if (codec) void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode });
+                if (codec) void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode });
               }}
               onForget={() => {
                 forgetDevice(d);
@@ -246,12 +245,6 @@ function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onF
           {summary}
         </button>
       )}
-      {isComputer && (
-        <button type="button" className="icon-btn" disabled={disabled} title={t("devices.terminal")}
-          aria-label={`${t("connect.openTerminal")} · ${title}`} onClick={open("terminal")}>
-          <IconTerminal size={17} />
-        </button>
-      )}
       <button type="button" ref={more} className="icon-btn more" aria-label={moreLabel} title={moreLabel}
         aria-expanded={expanded} onClick={(e) => {
           e.currentTarget.focus({ preventScroll: true });
@@ -263,11 +256,6 @@ function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onF
             <button type="button" disabled={disabled || !videoReady} onClick={open("viewOnly")} title={t("connect.viewOnlyTip")}>
               <IconEye size={17} />{t("connect.viewOnly")}
             </button>
-            {isComputer && (
-              <button type="button" disabled={disabled} onClick={open("terminal")} title={t("devices.terminal")}>
-                <IconTerminal size={17} />{t("connect.openTerminal")}
-              </button>
-            )}
             {windowsOrMac && (
               <button type="button" disabled={disabled || !videoReady} onClick={open("extension")}>
                 <IconExtension size={17} />{t("connect.extension")}

@@ -31,7 +31,6 @@ import {
   IconPlus,
   IconMonitor,
   IconSettings,
-  IconTerminal,
   IconAppWindow,
   IconExtension,
   IconWarn,
@@ -197,17 +196,16 @@ function SessionTab({
   const t = useT();
   useSession(s);
   const name = useSessionTitle(s);
-  const terminal = s.kind === "terminal";
-  const app = !terminal && s.application;
+  const app = s.application;
   const tabName = app ? s.appWindow?.title ?? t("connect.application") : name;
-  const mode = t(terminal ? "terminal.label" : `connect.${s.mode}`);
+  const mode = t(`connect.${s.mode}`);
   const multi = useStore((st) => st.servers.length > 1);
   const label = `${app && s.appWindow ? `${tabName} · ` : ""}${name} · ${mode} · ${fmtCode(s.code)}${multi ? ` · ${s.server}` : ""}`;
-  const closeTitle = t(terminal ? "terminal.disconnect" : api.kind === "web" ? "session.disconnect" : "tabs.closeSession");
+  const closeTitle = t(api.kind === "web" ? "session.disconnect" : "tabs.closeSession");
   return (
     <div
       data-session={s.id}
-      className={`tab ${active ? "active" : ""} ${s.state} ${terminal ? "terminal" : ""}`}
+      className={`tab ${active ? "active" : ""} ${s.state}`}
       title={`${label}\n${sessionStateText(s)}`}
       data-tauri-drag-region="false"
       onPointerDown={(e) => onPress(e, s.id)}
@@ -229,9 +227,6 @@ function SessionTab({
             <span className="spinner tiny" />
           ) : s.state === "closed" ? (
             <IconWarn size={14} className="tab-warn" />
-          ) : terminal ? (
-            // 终端标签：用终端的图标，和同一台电脑的桌面标签区分开
-            <IconTerminal size={18} className={`tab-term ${s.state}`} />
           ) : app ? (
             <IconAppWindow size={18} className={`tab-term ${s.state}`} />
           ) : s.extension ? (

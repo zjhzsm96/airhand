@@ -1,7 +1,7 @@
 // 设置：齿轮按钮打开，占满窗口（不是弹出层），左边是各部分，右边是内容。Esc 或"返回"回到原来的页面。
 //
 // * 通用：外观、全屏悬浮条位置、连接时播放远程声音、语言、本机名称；
-// * 本机（桌面版）：被控端的选项（开机自动启动、结束远程后锁屏、允许远程终端……）、控制码和配对码的更换、忘掉配对过的设备。
+// * 本机（桌面版）：被控端的选项（开机自动启动、结束远程后锁屏等）、控制码和配对码的更换、忘掉配对过的设备。
 //   以前这些都在托盘菜单里；
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
 // * 更新（桌面版，有更新源的构建才有）；
@@ -400,7 +400,7 @@ function HostPage({ host }: { host: HostState }) {
         </Group>
       )}
 
-      {(host.viewOnly != null || host.lockOnEnd !== null || host.remoteTerminal !== null || host.waylandMode || host.usbKeyboardMouse != null || host.virtualDisplayGpu != null || host.preventSleep !== null || awdl) && (
+      {(host.viewOnly != null || host.lockOnEnd !== null || host.waylandMode || host.usbKeyboardMouse != null || host.virtualDisplayGpu != null || host.preventSleep !== null || awdl) && (
         <Group title={t("settings.remote")}>
           {host.viewOnly != null && <AccessToggle viewOnly={host.viewOnly} />}
           {host.lockOnEnd !== null && (
@@ -409,15 +409,6 @@ function HostPage({ host }: { host: HostState }) {
               desc={t("lockOnEnd.hint")}
               checked={host.lockOnEnd}
               onChange={(on) => hostAction({ cmd: "setLockOnEnd", on })}
-            />
-          )}
-          {host.remoteTerminal !== null && (
-            <ToggleRow
-              title={t("remoteTerminal.title")}
-              desc={t(host.viewOnly ? "remoteTerminal.viewOnly" : "remoteTerminal.hint")}
-              checked={!host.viewOnly && host.remoteTerminal}
-              disabled={!!host.viewOnly}
-              onChange={(on) => hostAction({ cmd: "setRemoteTerminal", on })}
             />
           )}
           {host.waylandMode && (

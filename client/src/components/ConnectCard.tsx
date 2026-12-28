@@ -1,6 +1,6 @@
 // 一个表单、一个提交入口。切换标签时保留草稿，切换目标时绝不复用上一台设备的配对码。
 import { useEffect, useRef, useState } from "react";
-import { cancelConnect, openSession, openTerminal, resetDraft } from "../lib/actions";
+import { cancelConnect, openSession, resetDraft } from "../lib/actions";
 import { watchLocalScreen } from "../lib/local-screen";
 import { api } from "../lib/api";
 import { bestCodec } from "../lib/codec";
@@ -13,13 +13,13 @@ import { useT, type MsgKey } from "../lib/i18n";
 import { problemText } from "../lib/messages";
 import { CODEC_LABEL, PRESETS, presetDesc, presetName, presetSettings } from "../lib/presets";
 import { selectedRelay, store, useStore } from "../lib/store";
-import { IconAppWindow, IconArrowRight, IconChevron, IconClipboard, IconClose, IconExtension, IconEye, IconInfo, IconMonitor, IconServer, IconTerminal, IconWarn } from "./Icons";
+import { IconAppWindow, IconArrowRight, IconChevron, IconClipboard, IconClose, IconExtension, IconEye, IconMonitor, IconServer, IconWarn } from "./Icons";
 import { GlassSelect, LiquidChoices } from "./LiquidGlass";
 import { ExtensionPositionPicker } from "./ExtensionPositionPicker";
 import crystal from "./crystal.svg";
 
 const MODES = [
-  ["desktop", IconMonitor], ["viewOnly", IconEye], ["extension", IconExtension], ["application", IconAppWindow], ["terminal", IconTerminal],
+  ["desktop", IconMonitor], ["viewOnly", IconEye], ["extension", IconExtension], ["application", IconAppWindow],
 ] as const;
 
 function ResolutionFields() {
@@ -128,7 +128,6 @@ function ResolutionFields() {
 export function ConnectCard() {
   const t = useT();
   const { code, preset, mode, pairing, busy, error, resolution } = useStore((s) => s.draft);
-  const terminal = mode === "terminal";
   const application = mode === "application";
   const homeFocus = useStore((s) => s.homeFocus);
   const servers = useStore((s) => s.servers);
@@ -206,8 +205,7 @@ export function ConnectCard() {
     }
     setFeedback(null);
     const options = { pairing: pairing || null };
-    if (terminal) void openTerminal(code, options);
-    else if (codec) void openSession(code, presetSettings(preset, codec), { ...options, mode });
+    if (codec) void openSession(code, presetSettings(preset, codec), { ...options, mode });
   };
 
   return (
@@ -323,34 +321,30 @@ export function ConnectCard() {
           <ExtensionPositionPicker value={resolution.position} disabled={busy}
             onChange={(position) => store.patchDraft({ resolution: { ...resolution, position } })} />
         </>}
-        {terminal ? (
-          <div className="terminal-explainer"><IconInfo size={20} /><p>{t("connect.terminalTip")}</p></div>
-        ) : (
-          <div className="field quality-field">
-            <div className="field-label">
-              <span id="quality-title">{t("connect.quality")}</span>
-              {codec && <span className="codec-hint">{t("connect.prefer", { codec: CODEC_LABEL[codec] })}</span>}
-            </div>
-            <LiquidChoices className="presets" count={PRESETS.length} index={PRESETS.findIndex((p) => p.id === preset)}
-              disabled={busy} aria-labelledby="quality-title">
-              {PRESETS.map(({ id }) => (
-                <label key={id} title={presetDesc(id)}>
-                  <input type="radio" name="quality" value={id} checked={preset === id}
-                    onChange={() => store.patchDraft({ preset: id })} />
-                  <span>{presetName(id)}</span>
-                </label>
-              ))}
-            </LiquidChoices>
-            <p className="field-hint" aria-live="polite"><span key={mode + preset}>
-              {application ? t("connect.applicationTip") : mode === "viewOnly" ? t("connect.viewOnlyTip") : presetDesc(preset)}
-            </span></p>
+        <div className="field quality-field">
+          <div className="field-label">
+            <span id="quality-title">{t("connect.quality")}</span>
+            {codec && <span className="codec-hint">{t("connect.prefer", { codec: CODEC_LABEL[codec] })}</span>}
           </div>
-        )}
+          <LiquidChoices className="presets" count={PRESETS.length} index={PRESETS.findIndex((p) => p.id === preset)}
+            disabled={busy} aria-labelledby="quality-title">
+            {PRESETS.map(({ id }) => (
+              <label key={id} title={presetDesc(id)}>
+                <input type="radio" name="quality" value={id} checked={preset === id}
+                  onChange={() => store.patchDraft({ preset: id })} />
+                <span>{presetName(id)}</span>
+              </label>
+            ))}
+          </LiquidChoices>
+          <p className="field-hint" aria-live="polite"><span key={mode + preset}>
+            {application ? t("connect.applicationTip") : mode === "viewOnly" ? t("connect.viewOnlyTip") : presetDesc(preset)}
+          </span></p>
+        </div>
 
         <div className="card-actions">
-          <button type="submit" className="connect-button" aria-busy={busy} disabled={busy || saving || !online || (!terminal && !codec)}>
+          <button type="submit" className="connect-button" aria-busy={busy} disabled={busy || saving || !online || !codec}>
             {busy && <span className="spinner" />}
-            <span>{t(busy ? "connect.busy" : terminal ? "connect.openTerminal" : application ? "apps.choose" : "connect.go")}</span>
+            <span>{t(busy ? "connect.busy" : application ? "apps.choose" : "connect.go")}</span>
             {!busy && <IconArrowRight size={20} strokeWidth={2} />}
           </button>
           {busy && <button type="button" className="ghost-btn large" onClick={cancelConnect}>{t("connect.cancel")}</button>}

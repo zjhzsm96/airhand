@@ -12,11 +12,10 @@ import { OS } from "./platform";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
 import { DEFAULT_PRESET, type PresetId } from "./presets";
 import type { DesktopMode, RemoteSession } from "./session";
-import type { TerminalSession } from "./terminal";
 import { TOOLBAR_EDGES, type ToolbarEdge } from "./toolbar";
 
-/** 一个标签里的连接：桌面（画面）或者终端（见 terminal.ts） */
-export type Session = RemoteSession | TerminalSession;
+/** 一个标签里的远程连接 */
+export type Session = RemoteSession;
 
 /** 桌面会话（多屏总览、弹出窗口、画面的设置只管它们） */
 export const isDesktop = (s: Session): s is RemoteSession => s.kind === "desktop";
@@ -34,7 +33,7 @@ export interface Draft {
   /** 只与当前控制码关联，不写入设备记录。 */
   pairing: string;
   /** 当前选择的连接方式。 */
-  mode: DesktopMode | "terminal";
+  mode: DesktopMode;
   resolution: ResolutionDraft;
   resolutionError: boolean;
   busy: boolean;
@@ -42,18 +41,15 @@ export interface Draft {
   error: Problem | null;
 }
 
-/** 本次关闭的会话（Ctrl+Shift+T 重新打开最近关闭的一个）。终端没有画质（settings 为 null） */
+/** 本次关闭的会话（Ctrl+Shift+T 重新打开最近关闭的一个） */
 export interface Recent {
   server: string;
   code: string;
   name: string;
-  settings: QualitySettings | null;
+  settings: QualitySettings;
   mode: Draft["mode"];
   extension?: ExtensionChoice;
 }
-
-const sessionMode = (s: Session): Draft["mode"] =>
-  s.kind === "terminal" ? "terminal" : s.mode;
 
 /**
  * 等用户确认的操作：关闭窗口会断开所有会话；更换控制码、忘掉配对过的设备、退出 Airhand 都收不回来
@@ -63,7 +59,6 @@ export type Confirm =
   | { kind: "close"; sessions: number }
   | { kind: "newCode" }
   | { kind: "forgetPaired"; n: number }
-  | { kind: "endTerminal"; n: number; session?: TerminalSession }
   | { kind: "quit" };
 
 export interface RelayState extends Relay {
@@ -79,7 +74,7 @@ function idleRelay(r: Relay): RelayState {
 }
 
 interface State {
-  /** 顺序就是标签的顺序（桌面和终端都在里面） */
+  /** 顺序就是标签的顺序 */
   sessions: Session[];
   view: View;
   /** 控制台最小化或网页隐藏，只影响视频，不改变选中的标签。 */
@@ -472,7 +467,7 @@ export const store = {
       view: s.id,
       draft: { ...emptyDraft(), preset: state.draft.preset, resolution: state.draft.resolution,
         mode: isDesktop(s) && (s.initialMode === "viewOnly" || s.extension) ? s.initialMode : "desktop" },
-      recent: state.recent.filter((r) => !sameDevice(r, s) || r.mode !== sessionMode(s)),
+      recent: state.recent.filter((r) => !sameDevice(r, s) || r.mode !== s.mode),
     }),
   /** 关闭会话标签（断开连接）。和浏览器一样，关掉当前标签后显示右边的，没有就显示左边的 */
   remove: (id: string) => {
@@ -481,8 +476,8 @@ export const store = {
     const s = state.sessions[idx];
     s.dispose();
     const sessions = state.sessions.filter((x) => x.id !== id);
-    const settings = isDesktop(s) ? s.settings : null;
-    const mode = sessionMode(s);
+    const settings = s.settings;
+    const mode = s.mode;
     const recent = [
       { server: s.server, code: s.code, name: s.hostName, settings, mode, extension: isDesktop(s) ? s.extension : undefined },
       ...state.recent.filter((r) => !sameDevice(r, s) || r.mode !== mode),
@@ -531,7 +526,7 @@ export function useStore<T>(select: (s: State) => T): T {
 export function useSessionTitle(s: Session): string {
   const alias = useStore((st) => st.devices.find((d) => sameDevice(d, s))?.alias ?? null);
   const name = alias || s.hostName || fmtCode(s.code);
-  return s.kind === "terminal" && s.number !== null ? `#${s.number} · ${name}` : name;
+  return name;
 }
 
 /** 订阅单个会话的变化 */
