@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
+use airhand_link::link_conn::{LinkConn, LinkRecv};
 use airhand_link::wire::read_msg;
 use airhand_proto::handshake::MAX_MSG;
 use airhand_proto::signal::{
@@ -16,7 +17,7 @@ use airhand_proto::signal::{
 };
 use airhand_proto::{CODE_MAX, CODE_MIN, MAX_SIGNAL_MSG};
 use anyhow::{Result, bail};
-use quinn::{RecvStream, VarInt};
+use quinn::VarInt;
 use rand::Rng;
 use tracing::{debug, info, warn};
 
@@ -43,7 +44,7 @@ pub(super) struct HostEntry {
     name: String,
     os: String,
     tx: SignalTx,
-    conn: quinn::Connection,
+    conn: LinkConn,
     sessions: Arc<AtomicUsize>,
 }
 
@@ -72,9 +73,9 @@ struct Ctrl<'a> {
 
 /// 服务器看到的这条连接的来源地址（IPv4 映射的 IPv6 地址写成 IPv4）。会话开始时才取：
 /// 客户端换了网络、QUIC 连接迁移了的话是新的地址
-pub(super) fn observed(conn: &quinn::Connection) -> SocketAddr {
-    let a = conn.remote_address();
-    SocketAddr::new(a.ip().to_canonical(), a.port())
+pub(super) fn observed(conn: &LinkConn) -> Result<SocketAddr> {
+    let a = conn.remote_address()?;
+    Ok(SocketAddr::new(a.ip().to_canonical(), a.port()))
 }
 
 /// 连接请求被拒绝的原因（发给控制端的是 [`Denied::error`]）
@@ -93,6 +94,11 @@ enum Denied {
     Flooding,
     /// 对方会话数已满
     Busy,
+}
+
+enum ConnectFailure {
+    Denied(Denied),
+    Internal(anyhow::Error),
 }
 
 impl Denied {
@@ -159,7 +165,7 @@ fn forget_waiter(all: &mut HashMap<u32, Vec<Waiter>>, code: u32, conn_id: u64) {
 
 /// 被控端的一条连接（注册、换密钥时用）
 pub(super) struct HostConn<'a> {
-    pub(super) conn: &'a quinn::Connection,
+    pub(super) conn: &'a LinkConn,
     pub(super) conn_id: u64,
     pub(super) peer: SocketAddr,
     pub(super) name: &'a str,
@@ -171,7 +177,7 @@ impl Broker {
     pub(super) async fn host_loop(
         self: &Arc<Self>,
         host: &HostConn<'_>,
-        mut recv: RecvStream,
+        mut recv: LinkRecv,
         buf: &mut Vec<u8>,
         code: &mut Option<u32>,
     ) -> Result<()> {
@@ -481,7 +487,7 @@ impl Broker {
         peer: SocketAddr,
         name: String,
         tx: SignalTx,
-        mut recv: RecvStream,
+        mut recv: LinkRecv,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
         let ctrl = Ctrl {
@@ -526,16 +532,19 @@ impl Broker {
                 if init.len() > MAX_MSG {
                     bail!("an oversized handshake message");
                 }
-                let result = self.connect(&ctrl, code, resume, init, &mut waiting);
-                if let Err(denied) = result {
-                    if denied == Denied::Unknown {
-                        self.record_failure(ctrl.ip);
-                        // 放慢猜码速度
-                        tokio::time::sleep(Duration::from_millis(400)).await;
+                let result = match self.connect(&ctrl, code, resume, init, &mut waiting) {
+                    Ok(grant) => Ok(grant),
+                    Err(ConnectFailure::Denied(denied)) => {
+                        if denied == Denied::Unknown {
+                            self.record_failure(ctrl.ip);
+                            // 放慢猜码速度
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                        }
+                        info!(%peer, code, "connect request refused: {}", denied.describe());
+                        Err(denied.error())
                     }
-                    info!(%peer, code, "connect request refused: {}", denied.describe());
-                }
-                let result = result.map_err(Denied::error);
+                    Err(ConnectFailure::Internal(error)) => return Err(error),
+                };
                 let _ = tx.send(ServerMsg::connect_result(req_id, result));
             }
             anyhow::Ok(())
@@ -557,40 +566,40 @@ impl Broker {
         resume: Option<ResumeToken>,
         init: Vec<u8>,
         waiting: &mut Vec<u32>,
-    ) -> Result<SessionGrant, Denied> {
+    ) -> Result<SessionGrant, ConnectFailure> {
         let hosts = self.hosts.lock();
         let host = match resume {
             Some(token) => {
                 // 不是本服务器为这个控制码发的（伪造的、旧版本的、别的服务器的）：回答只取决于凭证本身，
                 // 和控制码在不在、有没有人用都无关，所以凭证不能用来猜码
                 if !self.vouches(code, &token) {
-                    return Err(Denied::Revoked);
+                    return Err(ConnectFailure::Denied(Denied::Revoked));
                 }
                 // 是本服务器为这个控制码发的：控制端本来就知道这个控制码，回答实情，不算猜错，也不必限速
                 match hosts.get(&code) {
                     Some(h) if h.ready => {
                         if !ct_eq(&self.resume_token(code, &h.secrets.cur), &token) {
                             // 被控端换过密钥（断开过所有控制端）、控制码换了主人
-                            return Err(Denied::Revoked);
+                            return Err(ConnectFailure::Denied(Denied::Revoked));
                         }
                         h
                     }
                     // 不在线，或者正在上线：等它
                     _ => {
                         self.wait(ctrl, code, waiting);
-                        return Err(Denied::Offline);
+                        return Err(ConnectFailure::Denied(Denied::Offline));
                     }
                 }
             }
             None => {
                 // 先检查限速再查控制码：被限速时不透露控制码是否存在
                 if self.failure_count(ctrl.ip) >= FAIL_LIMIT {
-                    return Err(Denied::Limited);
+                    return Err(ConnectFailure::Denied(Denied::Limited));
                 }
                 // 还没准备好的被控端（正在注册、正在断开）和不存在的控制码答得一样
                 match hosts.get(&code) {
                     Some(h) if h.ready => h,
-                    _ => return Err(Denied::Unknown),
+                    _ => return Err(ConnectFailure::Denied(Denied::Unknown)),
                 }
             }
         };
@@ -598,14 +607,18 @@ impl Broker {
         // 并且占着一个会话槽位直到配对超时。只数批准了的：被限速的来源本来就连上过这个控制码，这个回答不透露什么
         let source = (ctrl.ip, code);
         if self.connects.count(source) >= self.cfg.connects_per_minute {
-            return Err(Denied::Flooding);
+            return Err(ConnectFailure::Denied(Denied::Flooding));
         }
         // 预占一个会话槽位（超过上限时随之归还）
         let (slot, before) = SlotGuard::take(&host.sessions);
         if before >= self.cfg.max_sessions_per_host {
-            return Err(Denied::Busy);
+            return Err(ConnectFailure::Denied(Denied::Busy));
         }
         let label = format!("{}@{} -> {code}", ctrl.name, ctrl.peer);
+        let host_observed =
+            observed(&host.conn).map_err(ConnectFailure::Internal)?;
+        let ctrl_observed =
+            observed(&ctrl.tx.conn).map_err(ConnectFailure::Internal)?;
         let session_id = self.add_session(Session::new(
             (host.conn_id, host.conn.clone()),
             (ctrl.conn_id, ctrl.tx.conn.clone()),
@@ -618,19 +631,19 @@ impl Broker {
                 name: ctrl.name.to_string(),
                 ip: ctrl.peer.ip(),
             },
-            observed: observed(&host.conn),
+            observed: host_observed,
             init,
         };
         if host.tx.send(incoming).is_err() {
             // 被控端正在断开（槽位随着会话的登记一起归还）
             self.end_session(session_id);
-            return Err(match resume {
+            return Err(ConnectFailure::Denied(match resume {
                 Some(_) => {
                     self.wait(ctrl, code, waiting);
                     Denied::Offline
                 }
                 None => Denied::Unknown,
-            });
+            }));
         }
         self.connects.hit(source);
         info!(session_id, "{label}: session created");
@@ -639,7 +652,7 @@ impl Broker {
             host_name: host.name.clone(),
             host_os: host.os.clone(),
             resume: self.resume_token(code, &host.secrets.cur),
-            observed: observed(&ctrl.tx.conn),
+            observed: ctrl_observed,
         })
     }
 

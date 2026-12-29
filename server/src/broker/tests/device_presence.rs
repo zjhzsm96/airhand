@@ -185,7 +185,10 @@ async fn controller_restores_the_latest_watch_on_a_new_signal_connection() {
         let peer = conn.remote_address();
         let b = broker.clone();
         let c = conn.clone();
-        let handler = tokio::spawn(async move { b.handle_conn(c, peer).await });
+        let handler = tokio::spawn(async move {
+            b.handle_conn(airhand_link::link_conn::LinkConn::Quic(c), peer)
+                .await
+        });
         let s = timeout(Duration::from_secs(5), received.recv())
             .await
             .unwrap()

@@ -59,12 +59,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use airhand_link::link_conn::{LinkConn, LinkSend};
 use airhand_link::wire::{read_frame, write_msg};
 use airhand_proto::framing;
 use airhand_proto::signal::{ClientHello, DevicePresence, ServerHello, ServerMsg};
 use airhand_proto::{MAX_SIGNAL_MSG, Role, SIGNAL_VERSION};
 use anyhow::{Context, Result, bail};
-use quinn::{SendStream, VarInt};
+use quinn::VarInt;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -133,7 +134,7 @@ struct SignalTx {
     tx: mpsc::Sender<ServerMsg>,
     /// 列表只需要最新快照。大批设备同时变动也不占用 ConnectResult / Incoming 的队列。
     presence: watch::Sender<DevicePresence>,
-    conn: quinn::Connection,
+    conn: LinkConn,
 }
 
 impl SignalTx {
@@ -190,7 +191,7 @@ pub struct Stats {
 }
 
 async fn writer_loop(
-    mut send: SendStream,
+    mut send: LinkSend,
     mut rx: mpsc::Receiver<ServerMsg>,
     mut presence: watch::Receiver<DevicePresence>,
 ) {
@@ -291,7 +292,7 @@ impl Broker {
     pub async fn handle_incoming(self: Arc<Self>, incoming: quinn::Incoming) {
         let remote = incoming.remote_address();
         let peer = SocketAddr::new(remote.ip().to_canonical(), remote.port());
-        let conn = match timeout(HANDSHAKE_TIMEOUT, incoming).await {
+        let quic_conn = match timeout(HANDSHAKE_TIMEOUT, incoming).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
                 debug!(%peer, "handshake failed: {e}");
@@ -305,12 +306,13 @@ impl Broker {
         // 握手完成之后才算（地址已经验证过，伪造源地址占不了别人的名额）
         let Some(_slot) = self.admit(limiter_key(peer.ip())) else {
             info!(%peer, "too many connections from this network, refusing");
-            conn.close(
+            quic_conn.close(
                 VarInt::from_u32(close::TOO_MANY_CONNECTIONS),
                 b"too many connections from this network",
             );
             return;
         };
+        let conn = LinkConn::Quic(quic_conn);
         if let Err(e) = self.handle_conn(conn.clone(), peer).await {
             debug!(%peer, "connection ended: {e:#}");
         }
@@ -319,7 +321,7 @@ impl Broker {
 
     async fn handle_conn(
         self: &Arc<Self>,
-        conn: quinn::Connection,
+        conn: LinkConn,
         peer: SocketAddr,
     ) -> Result<()> {
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -344,7 +346,7 @@ impl Broker {
         } = framing::decode_known(&buf).context("the first message must be Hello")?;
         let mut hello = ServerHello::new(self.cfg.file_limit);
         if role == Role::Observe && version == SIGNAL_VERSION {
-            hello.observed = Some(registry::observed(&conn));
+            hello.observed = Some(registry::observed(&conn)?);
         }
         write_msg(&mut send, &hello).await?;
         if role == Role::Observe {

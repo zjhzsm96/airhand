@@ -7,6 +7,7 @@ use airhand_link::controller::{
 };
 use airhand_link::host::{Gate, HostStreams, Incoming, Request, Router};
 use airhand_link::lanes::open_lane;
+use airhand_link::link_conn::{LinkConn, LinkRecv, LinkSend};
 use airhand_link::net::{LinkConfig, Signal, connect_signal};
 use airhand_link::secure::{self, Identity, Initiator, InitiatorParams};
 use airhand_link::wire::{read_msg, write_msg};
@@ -28,6 +29,17 @@ use super::*;
 
 mod device_presence;
 mod relay_bench;
+
+fn quic_connection(conn: &LinkConn) -> &quinn::Connection {
+    conn.as_quic().expect("broker tests use QUIC connections")
+}
+
+fn quic_recv(recv: LinkRecv) -> quinn::RecvStream {
+    let LinkRecv::Quic(recv) = recv else {
+        panic!("broker tests use QUIC streams");
+    };
+    recv
+}
 
 /// 认得所有控制端的被控端（测试用：省掉配对）
 struct KnownGate(Identity);
@@ -1475,7 +1487,7 @@ async fn unknown_lanes_and_duplicate_persistent_streams_are_rejected() {
     let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
     let sid = ask(&mut ctrl, 1, id.code, None).await.unwrap().session_id;
     assert!(matches!(next(&mut host).await, ServerMsg::Incoming { .. }));
-    let lane = async |conn: &quinn::Connection, lane: SessionLane| {
+    let lane = async |conn: &LinkConn, lane: SessionLane| {
         let mut send = conn.open_uni().await.unwrap();
         send.write_all(&SessionHeader::new(sid, lane).encode())
             .await
@@ -1483,11 +1495,11 @@ async fn unknown_lanes_and_duplicate_persistent_streams_are_rejected() {
         send
     };
     // 另一端收到的：同样的会话头，然后是数据
-    let accept = async |conn: &quinn::Connection| {
-        let mut recv = timeout(Duration::from_secs(2), conn.accept_uni())
+    let accept = async |conn: &LinkConn| {
+        let mut recv = quic_recv(timeout(Duration::from_secs(2), conn.accept_uni())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap());
         let mut hdr = [0u8; SessionHeader::LEN];
         recv.read_exact(&mut hdr).await.unwrap();
         (SessionHeader::decode(&hdr).unwrap(), recv)
@@ -1565,10 +1577,10 @@ async fn frame_streams_are_relayed_one_frame_each() {
         send
     };
     let accept = async || {
-        let mut recv = timeout(Duration::from_secs(2), ctrl.conn.accept_uni())
+        let mut recv = quic_recv(timeout(Duration::from_secs(2), ctrl.conn.accept_uni())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap());
         let mut hdr = [0u8; SessionHeader::LEN];
         recv.read_exact(&mut hdr).await.unwrap();
         (SessionHeader::decode(&hdr).unwrap(), recv)
@@ -1654,10 +1666,10 @@ async fn file_streams_are_limited_by_the_relay() {
         send
     };
     let accept = async || {
-        let mut recv = timeout(Duration::from_secs(2), ctrl.conn.accept_uni())
+        let mut recv = quic_recv(timeout(Duration::from_secs(2), ctrl.conn.accept_uni())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap());
         let mut hdr = [0u8; SessionHeader::LEN];
         recv.read_exact(&mut hdr).await.unwrap();
         (SessionHeader::decode(&hdr).unwrap(), recv)
@@ -1721,7 +1733,7 @@ async fn file_streams_are_limited_by_the_relay() {
 
 /// 写完 `body`（不结束），等另一端接到这条流、读完这些字节
 async fn accept_after<F, Fut>(
-    s: &mut quinn::SendStream,
+    s: &mut LinkSend,
     body: &[u8],
     accept: &F,
 ) -> (airhand_proto::SessionHeader, quinn::RecvStream)
@@ -1753,7 +1765,7 @@ async fn datagrams_are_relayed_between_the_two_ends_of_a_session() {
             .concat()
             .into()
     };
-    let recv = async |conn: &quinn::Connection| {
+    let recv = async |conn: &LinkConn| {
         let d = timeout(Duration::from_secs(2), conn.read_datagram())
             .await
             .expect("no datagram")
@@ -1877,7 +1889,7 @@ async fn controller_service_gets_audio_over_datagrams() {
         got.push(AudioHeader::decode(&p).unwrap().seq);
     }
     assert_eq!(got, [1, 2, 3, 4, 5]);
-    assert!(host.conn.stats().frame_tx.datagram >= 5);
+    assert!(quic_connection(&host.conn).stats().frame_tx.datagram >= 5);
     drop(session);
 }
 
@@ -2084,7 +2096,7 @@ async fn new_codes_are_limited_per_network() {
     )
     .await
     .unwrap();
-    let reason = timeout(Duration::from_secs(5), sig.conn.closed())
+    let reason = timeout(Duration::from_secs(5), quic_connection(&sig.conn).closed())
         .await
         .unwrap();
     assert!(
@@ -2334,7 +2346,12 @@ async fn route_policy_controls_candidate_exchange_and_dual_stack_observations() 
     }
     let (cfg, dual) = local_relay().await;
     let (mut host, id) = register(&cfg, None).await;
-    let (hub, _hub) = DirectHub::start(&host.endpoint, &host.punch, &host.conn).unwrap();
+    let (hub, _hub) = DirectHub::start(
+        &host.endpoint,
+        &host.punch,
+        quic_connection(&host.conn),
+    )
+    .unwrap();
     let (router, _router) = Router::start(&host.conn);
     let gate = KnownGate(Identity::generate());
     let svc = ControllerService::start(
@@ -2481,7 +2498,12 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     let (broker, cfg) = start().await;
     let relay: SocketAddr = cfg.server.parse().unwrap();
     let (mut host, id) = register(&cfg, None).await;
-    let (hub, _hub_task) = DirectHub::start(&host.endpoint, &host.punch, &host.conn).unwrap();
+    let (hub, _hub_task) = DirectHub::start(
+        &host.endpoint,
+        &host.punch,
+        quic_connection(&host.conn),
+    )
+    .unwrap();
     let (router, _router) = Router::start(&host.conn);
     let svc = ControllerService::start(
         Arc::new(cfg.clone()),

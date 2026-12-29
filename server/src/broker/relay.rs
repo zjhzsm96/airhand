@@ -12,16 +12,17 @@
 //! 两端的控制通道一直没都到的会话由 [`Broker::janitor`] 清掉。
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use airhand_link::link_conn::{LinkConn, LinkRecv, LinkRecvError, LinkSend, LinkSendError};
 use airhand_proto::files::{self, reset};
 use airhand_proto::{
     MAX_FILE_STREAMS, MAX_FRAME_STREAMS, Role, SessionHeader, SessionLane, datagram,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use bytes::Bytes;
-use quinn::{ReadError, RecvStream, SendStream, VarInt, WriteError};
+use quinn::{ReadError, VarInt, WriteError};
 use rand::Rng;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -37,8 +38,8 @@ const PENDING_TTL: Duration = Duration::from_secs(20);
 /// 一个会话：从服务器批准开始，到任何一端的控制通道结束为止
 pub(super) struct Session {
     /// 两端的连接（编号和连接）
-    host: (u64, quinn::Connection),
-    ctrl: (u64, quinn::Connection),
+    host: (u64, LinkConn),
+    ctrl: (u64, LinkConn),
     created: Instant,
     /// 每一端开过哪些通道（第 i 位是 i 号通道），`[被控端, 控制端]`
     opened: [u8; 2],
@@ -59,8 +60,8 @@ const CONTROL: u8 = 1 << SessionLane::Control.number();
 
 impl Session {
     pub(super) fn new(
-        host: (u64, quinn::Connection),
-        ctrl: (u64, quinn::Connection),
+        host: (u64, LinkConn),
+        ctrl: (u64, LinkConn),
         slot: SlotGuard,
         label: String,
     ) -> Self {
@@ -84,7 +85,7 @@ impl Session {
     }
 
     /// 连接 `conn_id` 发来的东西转给谁；不是这个会话的两端时为 `None`
-    fn peer_of(&self, conn_id: u64) -> Option<&quinn::Connection> {
+    fn peer_of(&self, conn_id: u64) -> Option<&LinkConn> {
         if conn_id == self.host.0 {
             Some(&self.ctrl.1)
         } else if conn_id == self.ctrl.0 {
@@ -95,12 +96,17 @@ impl Session {
     }
 }
 
-fn reject(recv: RecvStream) {
-    reject_with(recv, 1);
+fn reject(recv: LinkRecv) -> Result<()> {
+    reject_with(recv, 1)
 }
 
-fn reject_with(mut recv: RecvStream, code: u32) {
-    let _ = recv.stop(VarInt::from_u32(code));
+fn reject_with(mut recv: LinkRecv, code: u32) -> Result<()> {
+    if let Err(error) = recv.stop(VarInt::from_u32(code))
+        && is_unsupported_recv(&error)
+    {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// 一条文件流最多转发多少字节、转发了的记在哪里（见模块说明）
@@ -126,49 +132,63 @@ enum Stop {
 /// 把 `rx` 转进 `tx`，直到 `rx` 结束（之后结束 `tx`）、出错或者会话结束（之后两头都断开）。
 /// 一头 reset / 叫停了，另一头用同一个错误码；有 `budget` 时超过了就两头都用 [`reset::RELAY_LIMIT`]
 async fn pipe(
-    mut rx: RecvStream,
-    mut tx: SendStream,
+    mut rx: LinkRecv,
+    mut tx: LinkSend,
     mut ended: watch::Receiver<bool>,
     mut budget: Option<Budget>,
-) {
+) -> Result<()> {
+    if budget.is_some() && tx.as_quic().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file relay cancellation monitoring is not supported by the TCP transport",
+        )
+        .into());
+    }
     // 文件接收方可能在发送方等额度时取消，不能等下一次写入才叫停源流。
-    let stopped = budget.is_some().then(|| tx.stopped());
+    let stopped = if budget.is_some() {
+        tx.as_quic().map(|send| send.stopped())
+    } else {
+        None
+    };
     let copy = async {
-        let mut chunks = [const { Bytes::new() }; 16];
+        let mut buffer = [0u8; 64 * 1024];
         loop {
-            // 只批量处理已经可读的块，不等凑满。两端 QUIC 每批各拿一次连接锁。
-            let n = match rx.read_chunks(&mut chunks).await {
+            let n = match rx.read(&mut buffer).await {
+                Ok(Some(0)) | Ok(None) => return Ok(()),
                 Ok(Some(n)) => n,
-                Ok(None) => return Ok(()),
-                Err(ReadError::Reset(code)) => return Err(Stop::Reset(code)),
+                Err(LinkRecvError::QuicRead(ReadError::Reset(code))) => {
+                    return Err(Stop::Reset(code));
+                }
                 Err(_) => return Err(Stop::Other),
             };
-            let batch = &mut chunks[..n];
             if let Some(b) = &mut budget {
-                let n = batch.iter().map(|chunk| chunk.len() as u64).sum();
+                let byte_count = n as u64;
                 if let Some(left) = &mut b.left {
-                    *left = left.checked_sub(n).ok_or(Stop::OverLimit)?;
+                    *left = left.checked_sub(byte_count).ok_or(Stop::OverLimit)?;
                 }
                 for c in &b.counted {
-                    c.fetch_add(n, Ordering::Relaxed);
+                    c.fetch_add(byte_count, Ordering::Relaxed);
                 }
             }
-            match tx.write_all_chunks(batch).await {
+            match tx.write_all(&buffer[..n]).await {
                 Ok(()) => {}
-                Err(WriteError::Stopped(code)) => return Err(Stop::Stopped(code)),
+                Err(LinkSendError::QuicWrite(WriteError::Stopped(code))) => {
+                    return Err(Stop::Stopped(code));
+                }
                 Err(_) => return Err(Stop::Other),
             }
+        }
+    };
+    let stopped = async {
+        match stopped {
+            Some(stopped) => stopped.await,
+            None => std::future::pending().await,
         }
     };
     let r = tokio::select! {
         r = copy => r,
         _ = ended.wait_for(|e| *e) => Err(Stop::Other),
-        r = async {
-            match stopped {
-                Some(stopped) => stopped.await,
-                None => std::future::pending().await,
-            }
-        } => Err(match r {
+        r = stopped => Err(match r {
             Ok(Some(code)) => Stop::Stopped(code),
             _ => Stop::Other,
         }),
@@ -178,15 +198,32 @@ async fn pipe(
     let (reset_with, stop_with) = match r {
         Ok(()) => {
             let _ = tx.finish();
-            return;
+            return Ok(());
         }
         Err(Stop::Reset(code)) => (code, zero),
         Err(Stop::Stopped(code)) => (zero, code),
         Err(Stop::OverLimit) => (limit, limit),
         Err(Stop::Other) => (zero, zero),
     };
-    let _ = tx.reset(reset_with);
-    let _ = rx.stop(stop_with);
+    if let Err(error) = tx.reset(reset_with)
+        && is_unsupported_send(&error)
+    {
+        return Err(error.into());
+    }
+    if let Err(error) = rx.stop(stop_with)
+        && is_unsupported_recv(&error)
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn is_unsupported_send(error: &LinkSendError) -> bool {
+    matches!(error, LinkSendError::Io(error) if error.kind() == io::ErrorKind::Unsupported)
+}
+
+fn is_unsupported_recv(error: &LinkRecvError) -> bool {
+    matches!(error, LinkRecvError::Io(error) if error.kind() == io::ErrorKind::Unsupported)
 }
 
 impl Broker {
@@ -252,8 +289,8 @@ impl Broker {
     /// 声音、画面确认、Ping 每个会话每秒几百个：这条连接自己记着它的会话的另一端（`peers`），
     /// 不用每个数据报都拿一次全局的 `sessions` 锁。会话结束时 `ended` 变了（会话丢掉之后发送端也没了），
     /// 记着的就作废；作废的记录在下一次查全局表时清掉
-    pub(super) async fn relay_datagrams(self: Arc<Self>, conn: quinn::Connection, conn_id: u64) {
-        let mut peers: HashMap<u64, (quinn::Connection, watch::Receiver<bool>)> = HashMap::new();
+    pub(super) async fn relay_datagrams(self: Arc<Self>, conn: LinkConn, conn_id: u64) {
+        let mut peers: HashMap<u64, (LinkConn, watch::Receiver<bool>)> = HashMap::new();
         let live = |ended: &watch::Receiver<bool>| matches!(ended.has_changed(), Ok(false));
         while let Ok(d) = conn.read_datagram().await {
             let Some(session_id) = datagram::session(&d) else {
@@ -280,7 +317,7 @@ impl Broker {
     /// 接受连接 `conn_id`（角色是 `role`）开过来的通道，各自转给会话的另一端
     pub(super) async fn accept_lanes(
         self: Arc<Self>,
-        conn: quinn::Connection,
+        conn: LinkConn,
         conn_id: u64,
         role: Role,
     ) {
@@ -337,14 +374,14 @@ impl Broker {
         self: Arc<Self>,
         conn_id: u64,
         role: Role,
-        mut recv: RecvStream,
+        mut recv: LinkRecv,
     ) -> Result<()> {
         let mut hdr = [0u8; SessionHeader::LEN];
         timeout(HANDSHAKE_TIMEOUT, recv.read_exact(&mut hdr))
             .await
             .context("timed out reading the session header")??;
         let Some(h) = SessionHeader::decode(&hdr) else {
-            reject(recv);
+            reject(recv)?;
             bail!("invalid session header");
         };
         let session_id = h.session_id;
@@ -353,7 +390,7 @@ impl Broker {
         // 文件流的上限（会话头之后的字节，见模块说明）：上限是 0 的服务器不转文件
         let file_budget = file.then(|| self.cfg.file_limit.map(files::wire_size));
         if file && self.cfg.file_limit == Some(0) {
-            reject_with(recv, reset::RELAY_LIMIT);
+            reject_with(recv, reset::RELAY_LIMIT)?;
             bail!("this server doesn't relay files");
         }
         let found = {
@@ -393,11 +430,11 @@ impl Broker {
         let (peer, ended, side, budget) = match found {
             Some(Ok(found)) => found,
             Some(Err(why)) => {
-                reject(recv);
+                reject(recv)?;
                 bail!("session lane {lane:?} rejected: {why}");
             }
             None => {
-                reject(recv);
+                reject(recv)?;
                 bail!("no such session on this connection: {session_id}");
             }
         };
@@ -408,13 +445,14 @@ impl Broker {
             anyhow::Ok(send)
         };
         let piped = match timeout(HANDSHAKE_TIMEOUT, open).await {
-            Ok(Ok(send)) => {
-                pipe(recv, send, ended, budget).await;
-                Ok(())
+            Ok(Ok(send)) => pipe(recv, send, ended, budget).await,
+            Ok(Err(error)) => {
+                reject(recv)?;
+                Err(error.context("can't open the lane to the other end"))
             }
-            r => {
-                reject(recv);
-                Err(anyhow!("can't open the lane to the other end: {r:?}"))
+            Err(error) => {
+                reject(recv)?;
+                Err(anyhow!("timed out opening the lane to the other end: {error}"))
             }
         };
         match lane {
