@@ -229,17 +229,37 @@ pub fn transport_config() -> TransportConfig {
     t
 }
 
-/// 一次连接尝试的证书校验结果（TLS 错误经过 QUIC 之后只剩一段文字，用这些来可靠地识别）
+/// 一次客户端连接尝试的证书校验结果：是否指纹不符，以及服务器证书指纹。
 #[derive(Default)]
-struct Seen {
+pub struct Seen {
     /// 证书指纹不符
     mismatch: AtomicBool,
     /// 服务器出示的证书的指纹
     fp: Mutex<Option<[u8; 32]>>,
 }
 
+impl Seen {
+    pub(crate) fn mismatch(&self) -> bool {
+        self.mismatch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn fingerprint(&self) -> Option<[u8; 32]> {
+        *self.fp.lock().unwrap()
+    }
+}
+
 /// `expected`：只认这个指纹；`None` 表示第一次连接，什么证书都接受（指纹记在 `seen` 里）
 fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
+    let tls = build_rustls_client_config(expected, seen)?;
+    let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    cfg.transport_config(Arc::new(transport_config()));
+    Ok(cfg)
+}
+
+pub(crate) fn build_rustls_client_config(
+    expected: Option<[u8; 32]>,
+    seen: Arc<Seen>,
+) -> Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -251,13 +271,11 @@ fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientCo
         }))
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    cfg.transport_config(Arc::new(transport_config()));
-    Ok(cfg)
+    Ok(tls)
 }
 
 /// 解析服务器地址，返回 (全部地址，按连接的先后排好, SNI)。
-async fn resolve(addr: &str) -> Result<(Vec<SocketAddr>, String)> {
+pub(crate) async fn resolve(addr: &str) -> Result<(Vec<SocketAddr>, String)> {
     let host = addr
         .rsplit_once(':')
         .map(|(h, _)| h)
@@ -552,7 +570,7 @@ async fn observe(connecting: quinn::Connecting, ipv4: bool) -> Result<SocketAddr
 
 /// 证书固定校验器：只比较叶子证书的 SHA-256 指纹，但仍然校验 TLS 1.3 握手签名。
 /// `pin` 为 `None`（第一次连接）时什么证书都接受，指纹记进 `seen`。
-struct PinnedVerifier {
+pub(crate) struct PinnedVerifier {
     provider: Arc<CryptoProvider>,
     pin: Option<[u8; 32]>,
     seen: Arc<Seen>,

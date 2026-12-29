@@ -67,6 +67,8 @@ pub mod tasks;
 pub mod transport;
 #[cfg(feature = "tcp-mux")]
 pub mod tcp_mux;
+#[cfg(feature = "tcp-mux")]
+pub mod tcp_tls;
 pub mod udp;
 pub mod wire;
 
