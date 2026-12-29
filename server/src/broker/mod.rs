@@ -66,8 +66,10 @@ use airhand_proto::signal::{ClientHello, DevicePresence, ServerHello, ServerMsg}
 use airhand_proto::{MAX_SIGNAL_MSG, Role, SIGNAL_VERSION};
 use anyhow::{Context, Result, bail};
 use quinn::VarInt;
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::codes::{Barrier, Bindings};
@@ -81,7 +83,7 @@ mod relay;
 mod tests;
 mod tokens;
 
-use limits::{Limiter, limiter_key};
+use limits::{ConnSlot, Limiter, limiter_key};
 use lock::{Rank, Ranked};
 use registry::{HostConn, HostEntry, Reserved, Waiter};
 use relay::Session;
@@ -289,6 +291,10 @@ impl Broker {
         self.file_bytes.load(Ordering::Relaxed)
     }
 
+    fn admit_peer(&self, peer: SocketAddr) -> Option<ConnSlot<'_>> {
+        self.admit(limiter_key(peer.ip()))
+    }
+
     pub async fn handle_incoming(self: Arc<Self>, incoming: quinn::Incoming) {
         let remote = incoming.remote_address();
         let peer = SocketAddr::new(remote.ip().to_canonical(), remote.port());
@@ -304,7 +310,7 @@ impl Broker {
             }
         };
         // 握手完成之后才算（地址已经验证过，伪造源地址占不了别人的名额）
-        let Some(_slot) = self.admit(limiter_key(peer.ip())) else {
+        let Some(_slot) = self.admit_peer(peer) else {
             info!(%peer, "too many connections from this network, refusing");
             quic_conn.close(
                 VarInt::from_u32(close::TOO_MANY_CONNECTIONS),
@@ -317,6 +323,49 @@ impl Broker {
             debug!(%peer, "connection ended: {e:#}");
         }
         conn.close(VarInt::from_u32(0), b"bye");
+    }
+
+    pub(super) async fn handle_tcp(
+        self: Arc<Self>,
+        stream: TcpStream,
+        peer: SocketAddr,
+        acceptor: TlsAcceptor,
+    ) {
+        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        let mux = match timeout(
+            HANDSHAKE_TIMEOUT,
+            airhand_link::tcp_tls::accept_tls(stream, acceptor),
+        )
+        .await
+        {
+            Ok(Ok(mux)) => mux,
+            Ok(Err(e)) => {
+                warn!(%peer, "TCP TLS handshake failed: {e}");
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    %peer,
+                    timeout = HANDSHAKE_TIMEOUT.as_secs(),
+                    "TCP TLS handshake timed out"
+                );
+                return;
+            }
+        };
+        let conn = LinkConn::Tcp(Arc::new(mux));
+        let Some(_slot) = self.admit_peer(peer) else {
+            info!(%peer, "too many TCP connections from this network, refusing");
+            conn.close(
+                VarInt::from_u32(close::TOO_MANY_CONNECTIONS),
+                b"too many connections from this network",
+            );
+            return;
+        };
+        if let Err(e) = self.handle_conn(conn.clone(), peer).await {
+            warn!(%peer, "TCP connection ended: {e:#}");
+        }
+        conn.close(VarInt::from_u32(0), b"bye");
+        info!(%peer, "TCP client disconnected");
     }
 
     async fn handle_conn(

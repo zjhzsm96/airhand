@@ -2,6 +2,7 @@
 //!
 //! 环境变量：
 //! * `AIRHAND_LISTEN`        监听地址，默认 `[::]:4433`（UDP 双栈，不可用时回退 IPv4）
+//! * `AIRHAND_LISTEN_TCP`    TCP 监听地址，默认复用 `AIRHAND_LISTEN` 的主机和端口
 //! * `AIRHAND_CERT`          证书路径，默认 `data/cert.pem`，`data` 是服务端程序旁边的文件夹（不存在则自动创建，证书不存在则自动生成）
 //! * `AIRHAND_KEY`           私钥路径，默认 `data/key.pem`（同上）
 //! * `AIRHAND_DB`            SQLite 数据库（固定控制码的绑定表、作废了的控制码，见 [`codes`]），默认和证书放在同一个目录（默认 `data/airhand.db`）
@@ -21,6 +22,7 @@ mod broker;
 mod codes;
 mod tls;
 
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +32,7 @@ use anyhow::{Context, Result};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::net::{TcpListener, TcpSocket};
 use tracing::info;
 
 fn env_or(key: &str, default: &str) -> String {
@@ -113,6 +116,66 @@ fn bind_relay(configured: &str, default_port: u16) -> Result<UdpSocket> {
         .with_context(|| format!("can't listen on UDP port {default_port}"))
 }
 
+fn bind_tcp_addr(addr: SocketAddr) -> io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
+
+/// Bind an explicit address as given. For an unspecified IPv6 address, also bind IPv4 when the
+/// IPv6 listener is v6-only; if IPv6 itself is unavailable on the default path, fall back to IPv4.
+fn bind_relay_tcp(
+    configured: &str,
+    default_addr: SocketAddr,
+) -> Result<(TcpListener, Option<TcpListener>)> {
+    let explicit = !configured.trim().is_empty();
+    let addr = if explicit {
+        configured
+            .parse::<SocketAddr>()
+            .context("invalid AIRHAND_LISTEN_TCP")?
+    } else {
+        default_addr
+    };
+
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        match bind_tcp_addr(addr) {
+            Ok(ipv6) => {
+                let ipv4_addr =
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, ipv6.local_addr()?.port()));
+                match bind_tcp_addr(ipv4_addr) {
+                    Ok(ipv4) => Ok((ipv6, Some(ipv4))),
+                    // An IPv6 dual-stack socket already owns the IPv4 wildcard/port as well.
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => Ok((ipv6, None)),
+                    Err(e) if !explicit => {
+                        tracing::warn!("dual-stack TCP is unavailable ({e}), trying IPv4");
+                        drop(ipv6);
+                        bind_tcp_addr(ipv4_addr)
+                            .map(|ipv4| (ipv4, None))
+                            .with_context(|| format!("can't listen on TCP port {}", addr.port()))
+                    }
+                    Err(e) => Err(e).with_context(|| format!("can't bind IPv4 TCP on {ipv4_addr}")),
+                }
+            }
+            Err(e) if !explicit => {
+                tracing::warn!("dual-stack TCP is unavailable ({e}), trying IPv4");
+                let ipv4_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, addr.port()));
+                bind_tcp_addr(ipv4_addr)
+                    .map(|ipv4| (ipv4, None))
+                    .with_context(|| format!("can't listen on TCP port {}", addr.port()))
+            }
+            Err(e) => Err(e).with_context(|| format!("can't listen on TCP address {addr}")),
+        }
+    } else {
+        bind_tcp_addr(addr)
+            .map(|listener| (listener, None))
+            .with_context(|| format!("can't listen on TCP address {addr}"))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -172,10 +235,15 @@ async fn main() -> Result<()> {
     info!(
         "(to enable certificate pinning, set AIRHAND_SERVER_FP to this fingerprint when building the clients and when starting the web console; installed desktop clients can also set it in the console's server panel or as server_fp in config.toml, and Android in Settings)"
     );
+    let tcp_tls = tls::rustls_server_config(cert.chain.clone(), cert.key.clone_key())?;
+    let tcp_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tcp_tls));
 
     // 收发缓冲区调大了的 socket（见 airhand_link::udp；Linux 上还要在宿主机上调大 net.core.rmem_max / wmem_max）
     let socket = bind_relay(&env_or("AIRHAND_LISTEN", ""), 4433)?;
     let listen = socket.local_addr()?;
+    let (tcp_listener, tcp_listener_v4) =
+        bind_relay_tcp(&env_or("AIRHAND_LISTEN_TCP", ""), listen)?;
+    let tcp_listen = tcp_listener.local_addr()?;
     let runtime = quinn::default_runtime().context("no async runtime")?;
     let endpoint = Endpoint::new(
         EndpointConfig::default(),
@@ -185,6 +253,10 @@ async fn main() -> Result<()> {
     )
     .with_context(|| format!("can't listen on {listen}"))?;
     info!("Airhand server started on udp://{listen}, up to {max_sessions} sessions per host");
+    info!("Airhand server started on tcp://{tcp_listen}");
+    if let Some(listener) = &tcp_listener_v4 {
+        info!("Airhand server started on tcp://{}", listener.local_addr()?);
+    }
     match file_limit {
         None => info!("clipboard files: no limit on what the relay carries"),
         Some(0) => info!("clipboard files: not relayed (direct connections only)"),
@@ -232,6 +304,31 @@ async fn main() -> Result<()> {
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
                 tokio::spawn(broker.clone().handle_incoming(incoming));
+            }
+            accepted = tcp_listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        tokio::spawn(
+                            broker.clone().handle_tcp(stream, peer, tcp_acceptor.clone())
+                        );
+                    }
+                    Err(e) => tracing::warn!("TCP accept failed: {e}"),
+                }
+            }
+            accepted = async {
+                match &tcp_listener_v4 {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        tokio::spawn(
+                            broker.clone().handle_tcp(stream, peer, tcp_acceptor.clone())
+                        );
+                    }
+                    Err(e) => tracing::warn!("TCP accept failed: {e}"),
+                }
             }
             _ = &mut shutdown => {
                 info!("shutting down…");
@@ -310,6 +407,21 @@ mod tests {
         assert!(bind_relay("not an address", 0).is_err());
         let socket = bind_relay("", 0).unwrap();
         assert!(socket.local_addr().unwrap().ip().is_unspecified());
+    }
+
+    #[tokio::test]
+    async fn explicit_tcp_bindings_are_respected() {
+        let (listener, ipv4) =
+            bind_relay_tcp(
+                "127.0.0.1:0",
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 4433)),
+            )
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+        assert_ne!(addr.port(), 0);
+        assert!(ipv4.is_none());
+        assert!(bind_relay_tcp("not an address", addr).is_err());
     }
 
     #[test]
