@@ -4,14 +4,16 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf,
+};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -19,11 +21,17 @@ use tokio::time::Instant;
 
 const HEADER_LEN: usize = 9;
 const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
-const MAX_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 const ACCEPT_QUEUE: usize = 128;
 const DATAGRAM_QUEUE: usize = 64;
 const STREAM_QUEUE: usize = 16;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+static NEXT_CONNECTION_ID: AtomicUsize = AtomicUsize::new(1);
+
+trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
+
+type BoxedIo = Box<dyn AsyncIo>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -32,6 +40,7 @@ enum Kind {
     Data = 1,
     Fin = 2,
     Datagram = 3,
+    OpenBi = 4,
 }
 
 impl TryFrom<u8> for Kind {
@@ -43,6 +52,7 @@ impl TryFrom<u8> for Kind {
             1 => Ok(Self::Data),
             2 => Ok(Self::Fin),
             3 => Ok(Self::Datagram),
+            4 => Ok(Self::OpenBi),
             _ => Err(invalid_data("unknown frame kind")),
         }
     }
@@ -73,16 +83,18 @@ enum StreamEvent {
 struct IncomingStream {
     tx: mpsc::Sender<StreamEvent>,
     opened: bool,
+    local_opened: bool,
     finished: bool,
-    received: u64,
 }
 
 struct Inner {
-    writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+    writer: Arc<AsyncMutex<WriteHalf<BoxedIo>>>,
     outbound_tx: mpsc::UnboundedSender<Outbound>,
     next_stream_id: AtomicU32,
     bi_opened: AtomicBool,
+    bi_accepted: AtomicBool,
     bi_recv: Mutex<Option<mpsc::Receiver<StreamEvent>>>,
+    bi_open_tx: watch::Sender<bool>,
     accept_tx: mpsc::Sender<TcpRecvStream>,
     accept_rx: AsyncMutex<mpsc::Receiver<TcpRecvStream>>,
     datagram_send_tx: mpsc::Sender<Bytes>,
@@ -91,6 +103,8 @@ struct Inner {
     streams: AsyncMutex<HashMap<u32, IncomingStream>>,
     closed_tx: watch::Sender<Option<CloseInfo>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    stable_id: usize,
+    remote_address: Option<SocketAddr>,
 }
 
 /// The synchronous result of enqueueing an outbound datagram; awaiting it returns that result.
@@ -212,15 +226,7 @@ impl Inner {
                     return Err(invalid_data("OPEN_UNI frame must be empty"));
                 }
                 if frame.stream_id == 0 {
-                    let mut streams = self.streams.lock().await;
-                    let stream = streams
-                        .get_mut(&0)
-                        .ok_or_else(|| invalid_data("missing bidirectional stream state"))?;
-                    if stream.opened {
-                        return Err(invalid_data("duplicate bidirectional OPEN_UNI"));
-                    }
-                    stream.opened = true;
-                    return Ok(());
+                    return Err(invalid_data("OPEN_UNI cannot use stream_id 0"));
                 }
 
                 let (tx, rx) = mpsc::channel(STREAM_QUEUE);
@@ -234,8 +240,8 @@ impl Inner {
                         IncomingStream {
                             tx,
                             opened: true,
+                            local_opened: false,
                             finished: false,
-                            received: 0,
                         },
                     );
                 }
@@ -244,6 +250,21 @@ impl Inner {
                     .send(stream)
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "accept queue closed"))
+            }
+            Kind::OpenBi => {
+                if frame.stream_id != 0 || !frame.payload.is_empty() {
+                    return Err(invalid_data("OPEN_BI must have stream_id 0 and an empty payload"));
+                }
+                let mut streams = self.streams.lock().await;
+                let stream = streams
+                    .get_mut(&0)
+                    .ok_or_else(|| invalid_data("missing bidirectional stream state"))?;
+                if stream.opened {
+                    return Err(invalid_data("duplicate OPEN_BI"));
+                }
+                stream.opened = true;
+                self.bi_open_tx.send_replace(true);
+                Ok(())
             }
             Kind::Data => {
                 if frame.payload.is_empty() {
@@ -254,14 +275,9 @@ impl Inner {
                     let stream = streams
                         .get_mut(&frame.stream_id)
                         .ok_or_else(|| invalid_data("DATA for unopened stream"))?;
-                    if !stream.opened || stream.finished {
+                    if (!stream.opened && !stream.local_opened) || stream.finished {
                         return Err(invalid_data("DATA for closed stream"));
                     }
-                    stream.received = stream
-                        .received
-                        .checked_add(frame.payload.len() as u64)
-                        .filter(|n| *n <= MAX_STREAM_BYTES)
-                        .ok_or_else(|| invalid_data("stream exceeds 64 MiB"))?;
                     stream.tx.clone()
                 };
                 let _ = tx.send(StreamEvent::Data(frame.payload)).await;
@@ -276,7 +292,7 @@ impl Inner {
                     let stream = streams
                         .get_mut(&frame.stream_id)
                         .ok_or_else(|| invalid_data("FIN for unopened stream"))?;
-                    if !stream.opened || stream.finished {
+                    if (!stream.opened && !stream.local_opened) || stream.finished {
                         return Err(invalid_data("duplicate FIN or FIN before OPEN_UNI"));
                     }
                     stream.finished = true;
@@ -305,11 +321,30 @@ pub struct TcpMuxConnection {
 
 impl TcpMuxConnection {
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
-        Ok(Self::from_stream(TcpStream::connect(addr).await?))
+        let stream = TcpStream::connect(addr).await?;
+        let remote_address = stream.peer_addr()?;
+        Ok(Self::from_stream_with_remote_addr(stream, remote_address))
     }
 
-    pub fn from_stream(stream: TcpStream) -> Self {
-        let (reader, writer) = stream.into_split();
+    pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_stream_inner(stream, None)
+    }
+
+    pub fn from_stream_with_remote_addr<S>(stream: S, remote_address: SocketAddr) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_stream_inner(stream, Some(remote_address))
+    }
+
+    fn from_stream_inner<S>(stream: S, remote_address: Option<SocketAddr>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (reader, writer) = tokio::io::split(Box::new(stream) as BoxedIo);
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE);
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
         let (datagram_send_tx, mut datagram_send_rx) = mpsc::channel(DATAGRAM_QUEUE);
@@ -321,17 +356,20 @@ impl TcpMuxConnection {
             IncomingStream {
                 tx: bi_tx,
                 opened: false,
+                local_opened: false,
                 finished: false,
-                received: 0,
             },
         );
         let (closed_tx, _) = watch::channel(None);
+        let (bi_open_tx, _) = watch::channel(false);
         let inner = Arc::new(Inner {
             writer: Arc::new(AsyncMutex::new(writer)),
             outbound_tx,
             next_stream_id: AtomicU32::new(1),
             bi_opened: AtomicBool::new(false),
+            bi_accepted: AtomicBool::new(false),
             bi_recv: Mutex::new(Some(bi_rx)),
+            bi_open_tx,
             accept_tx,
             accept_rx: AsyncMutex::new(accept_rx),
             datagram_send_tx,
@@ -340,6 +378,8 @@ impl TcpMuxConnection {
             streams: AsyncMutex::new(streams),
             closed_tx,
             tasks: Mutex::new(Vec::new()),
+            stable_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            remote_address,
         });
 
         let read_inner = inner.clone();
@@ -449,10 +489,11 @@ impl TcpMuxConnection {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| invalid_input("bidirectional receive stream already taken"))?;
+        self.mark_bi_local_opened().await?;
         self.inner
             .send_frame(Frame {
                 stream_id: 0,
-                kind: Kind::OpenUni,
+                kind: Kind::OpenBi,
                 payload: Bytes::new(),
             })
             .await?;
@@ -460,6 +501,62 @@ impl TcpMuxConnection {
             TcpSendStream::new(0, self.inner.clone()),
             TcpRecvStream::new(0, recv, self.inner.closed_tx.subscribe()),
         ))
+    }
+
+    pub async fn accept_bi(&self) -> io::Result<(TcpSendStream, TcpRecvStream)> {
+        if self
+            .inner
+            .bi_accepted
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(invalid_input("accept_bi may only be called once"));
+        }
+        let recv = self
+            .inner
+            .bi_recv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| invalid_input("bidirectional receive stream already taken"))?;
+        let mut opened = self.inner.bi_open_tx.subscribe();
+        let mut closed = self.inner.closed_tx.subscribe();
+        loop {
+            if *opened.borrow_and_update() {
+                break;
+            }
+            if let Some(error) = self.inner.closed_error() {
+                return Err(error);
+            }
+            tokio::select! {
+                result = opened.changed() => {
+                    if result.is_err() {
+                        return Err(self.inner.closed_error().unwrap_or_else(|| {
+                            io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")
+                        }));
+                    }
+                }
+                _ = closed.changed() => {
+                    return Err(self.inner.closed_error().unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")
+                    }));
+                }
+            }
+        }
+        self.mark_bi_local_opened().await?;
+        Ok((
+            TcpSendStream::new(0, self.inner.clone()),
+            TcpRecvStream::new(0, recv, self.inner.closed_tx.subscribe()),
+        ))
+    }
+
+    async fn mark_bi_local_opened(&self) -> io::Result<()> {
+        let mut streams = self.inner.streams.lock().await;
+        let stream = streams
+            .get_mut(&0)
+            .ok_or_else(|| invalid_data("missing bidirectional stream state"))?;
+        stream.local_opened = true;
+        Ok(())
     }
 
     pub async fn open_uni(&self) -> io::Result<TcpSendStream> {
@@ -556,6 +653,16 @@ impl TcpMuxConnection {
         }
     }
 
+    pub fn stable_id(&self) -> usize {
+        self.inner.stable_id
+    }
+
+    pub fn remote_address(&self) -> io::Result<SocketAddr> {
+        self.inner
+            .remote_address
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "remote address unavailable"))
+    }
+
     pub fn close(&self) {
         self.inner.fail(io::Error::new(
             io::ErrorKind::ConnectionAborted,
@@ -573,7 +680,6 @@ impl Drop for TcpMuxConnection {
 pub struct TcpSendStream {
     stream_id: u32,
     inner: Arc<Inner>,
-    written: u64,
     finished: bool,
     flush_rx: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
     shutdown_rx: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
@@ -585,7 +691,6 @@ impl TcpSendStream {
         Self {
             stream_id,
             inner,
-            written: 0,
             finished: false,
             flush_rx: None,
             shutdown_rx: None,
@@ -601,12 +706,6 @@ impl TcpSendStream {
         if self.finished {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream is finished"));
         }
-        let new_total = self
-            .written
-            .checked_add(bytes.len() as u64)
-            .filter(|n| *n <= MAX_STREAM_BYTES)
-            .ok_or_else(|| invalid_input("stream exceeds 64 MiB"))?;
-        self.written = new_total;
         for chunk in bytes.chunks(MAX_FRAME_PAYLOAD) {
             self.send_frame(Frame {
                     stream_id: self.stream_id,
@@ -682,21 +781,14 @@ impl AsyncWrite for TcpSendStream {
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let remaining = (MAX_STREAM_BYTES - this.written) as usize;
-        if remaining == 0 {
-            return Poll::Ready(Err(invalid_input("stream exceeds 64 MiB")));
-        }
-        let count = buffer.len().min(MAX_FRAME_PAYLOAD).min(remaining);
+        let count = buffer.len().min(MAX_FRAME_PAYLOAD);
         let frame = Frame {
             stream_id: this.stream_id,
             kind: Kind::Data,
             payload: Bytes::copy_from_slice(&buffer[..count]),
         };
         match this.enqueue_frame(frame) {
-            Ok(()) => {
-                this.written += count as u64;
-                Poll::Ready(Ok(count))
-            }
+            Ok(()) => Poll::Ready(Ok(count)),
             Err(error) => Poll::Ready(Err(error)),
         }
     }
@@ -928,13 +1020,13 @@ impl AsyncRead for TcpRecvStream {
     }
 }
 
-async fn read_loop(mut reader: OwnedReadHalf, inner: &Arc<Inner>) -> io::Result<()> {
+async fn read_loop(mut reader: ReadHalf<BoxedIo>, inner: &Arc<Inner>) -> io::Result<()> {
     loop {
         inner.dispatch(read_frame(&mut reader).await?).await?;
     }
 }
 
-async fn read_frame(reader: &mut OwnedReadHalf) -> io::Result<Frame> {
+async fn read_frame(reader: &mut ReadHalf<BoxedIo>) -> io::Result<Frame> {
     let mut header = [0u8; HEADER_LEN];
     if reader.read(&mut header[..1]).await? == 0 {
         return Err(io::Error::new(
@@ -1094,5 +1186,74 @@ mod tests {
         }
         assert_eq!(received.get(&first_id).unwrap(), b"first-stream");
         assert_eq!(received.get(&second_id).unwrap(), b"second-stream");
+    }
+
+    #[tokio::test]
+    async fn accept_bi_receives_both_directions() {
+        let (client, server) = pair().await;
+        let (client_streams, server_streams) =
+            tokio::join!(client.open_bi(), server.accept_bi());
+        let (mut client_send, mut client_recv) = client_streams.unwrap();
+        let (mut server_send, mut server_recv) = server_streams.unwrap();
+
+        client_send.write_all(b"from client").await.unwrap();
+        client_send.finish().await.unwrap();
+        let mut client_msg = [0; 11];
+        server_recv.read_exact(&mut client_msg).await.unwrap();
+        assert_eq!(&client_msg, b"from client");
+        assert_eq!(server_recv.read(&mut [0; 1]).await.unwrap(), 0);
+
+        server_send.write_all(b"from server").await.unwrap();
+        server_send.finish().await.unwrap();
+        let mut server_msg = [0; 11];
+        client_recv.read_exact(&mut server_msg).await.unwrap();
+        assert_eq!(&server_msg, b"from server");
+        assert_eq!(client_recv.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn bidirectional_stream_can_exceed_64_mib() {
+        const TOTAL: usize = 65 * 1024 * 1024;
+        let (client, server) = pair().await;
+        let (client_streams, server_streams) =
+            tokio::join!(client.open_bi(), server.accept_bi());
+        let (mut send, _) = client_streams.unwrap();
+        let (_, mut recv) = server_streams.unwrap();
+        let writer = tokio::spawn(async move {
+            let chunk = vec![0x5a; MAX_FRAME_PAYLOAD];
+            for _ in 0..TOTAL / MAX_FRAME_PAYLOAD {
+                send.write_all(&chunk).await?;
+            }
+            send.finish().await
+        });
+        let reader = async move {
+            let mut buffer = [0; 8192];
+            let mut total = 0;
+            loop {
+                let count = recv.read(&mut buffer).await?;
+                if count == 0 {
+                    return io::Result::Ok(total);
+                }
+                total += count;
+            }
+        };
+        let (written, received) = tokio::join!(writer, reader);
+        written.unwrap().unwrap();
+        assert_eq!(received.unwrap(), TOTAL);
+    }
+
+    #[tokio::test]
+    async fn generic_async_io_supports_bidirectional_streams() {
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let client = TcpMuxConnection::from_stream(left);
+        let server = TcpMuxConnection::from_stream(right);
+        let (client_streams, server_streams) =
+            tokio::join!(client.open_bi(), server.accept_bi());
+        let (mut send, _) = client_streams.unwrap();
+        let (_, mut recv) = server_streams.unwrap();
+        send.write_all(b"duplex").await.unwrap();
+        let mut message = [0; 6];
+        recv.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"duplex");
     }
 }

@@ -45,7 +45,7 @@ pub mod flow;
 pub mod host;
 #[cfg(feature = "client")]
 pub mod lanes;
-#[cfg(feature = "client")]
+#[cfg(feature = "tcp-mux")]
 pub mod link_conn;
 #[cfg(feature = "client")]
 pub mod merge;
@@ -65,7 +65,7 @@ pub mod secure;
 pub mod tasks;
 #[cfg(feature = "client")]
 pub mod transport;
-#[cfg(feature = "client")]
+#[cfg(feature = "tcp-mux")]
 pub mod tcp_mux;
 pub mod udp;
 pub mod wire;

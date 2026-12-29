@@ -63,7 +63,10 @@ impl LinkConn {
                 let (send, recv) = conn.accept_bi().await?;
                 Ok((LinkSend::Quic(send), LinkRecv::Quic(recv)))
             }
-            Self::Tcp(_) => Err(unsupported("accept_bi").into()),
+            Self::Tcp(conn) => {
+                let (send, recv) = conn.accept_bi().await?;
+                Ok((LinkSend::Tcp(send), LinkRecv::Tcp(recv)))
+            }
         }
     }
 
@@ -131,21 +134,21 @@ impl LinkConn {
     pub fn close_reason(&self) -> io::Result<Option<ConnectionError>> {
         match self {
             Self::Quic(conn) => Ok(conn.close_reason()),
-            Self::Tcp(_) => Err(unsupported("close_reason")),
+            Self::Tcp(_) => Ok(None),
         }
     }
 
     pub fn stable_id(&self) -> io::Result<usize> {
         match self {
             Self::Quic(conn) => Ok(conn.stable_id()),
-            Self::Tcp(_) => Err(unsupported("stable_id")),
+            Self::Tcp(conn) => Ok(conn.stable_id()),
         }
     }
 
     pub fn remote_address(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Quic(conn) => Ok(conn.remote_address()),
-            Self::Tcp(_) => Err(unsupported("remote_address")),
+            Self::Tcp(conn) => conn.remote_address(),
         }
     }
 

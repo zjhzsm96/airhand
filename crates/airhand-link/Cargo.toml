@@ -28,6 +28,17 @@ client = [
     "dep:sha2",
     "dep:snow",
     "dep:spake2",
+    "tcp-mux",
+    "tokio/rt",
+    "tokio/macros",
+    "tokio/sync",
+    "tokio/time",
+    "tokio/net",
+]
+# TCP stream multiplexing and the transport-neutral connection handle.
+tcp-mux = [
+    "dep:bytes",
+    "dep:quinn",
     "tokio/rt",
     "tokio/macros",
     "tokio/sync",
