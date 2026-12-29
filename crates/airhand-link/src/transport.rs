@@ -17,12 +17,12 @@ use airhand_proto::minicbor::Decode;
 use airhand_proto::session::{ControllerMsg, HostMsg};
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use quinn::SendStream;
 use std::future::Future;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::debug;
 
+use crate::link_conn::LinkSend;
 use crate::secure::{Opener, Sealer};
 
 /// 加密一帧（`u32 长度 | 明文`）。编码时多留了加密开销的位置，通常不用重新分配（[`framing::encode_with_spare`]、
@@ -50,7 +50,7 @@ impl Frames for mpsc::Receiver<Bytes> {
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 往中转上的一条流写一帧密文：写不进去是错误（会话结束）
-pub(crate) async fn write_sealed(send: &mut SendStream, sealed: Bytes) -> Result<()> {
+pub(crate) async fn write_sealed(send: &mut LinkSend, sealed: Bytes) -> Result<()> {
     tokio::time::timeout(WRITE_TIMEOUT, send.write_chunk(sealed))
         .await
         .context("session writer stalled")??;
@@ -60,7 +60,7 @@ pub(crate) async fn write_sealed(send: &mut SendStream, sealed: Bytes) -> Result
 /// 把 `rx` 里排好队的帧（明文，已经带长度前缀）加密后依次写进本端的一条通道，`rx` 发完后正常结束这条流。
 /// `mirror`：控制通道在直连通着时每一帧也从直连发一份（中转上照样是完整的一份，见 [`Paths::mirror`]）
 pub async fn write_lane(
-    mut send: SendStream,
+    mut send: LinkSend,
     mut rx: impl Frames,
     mut sealer: Sealer,
     mirror: Option<Paths>,

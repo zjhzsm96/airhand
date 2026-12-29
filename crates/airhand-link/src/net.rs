@@ -28,8 +28,7 @@ use airhand_proto::{ALPN, MAX_SIGNAL_MSG, Role, SIGNAL_VERSION};
 use anyhow::{Context, Result, anyhow, bail};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{
-    ClientConfig, Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig,
-    VarInt,
+    ClientConfig, Endpoint, EndpointConfig, TransportConfig, VarInt,
 };
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -41,6 +40,7 @@ use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use crate::direct::Punch;
+use crate::link_conn::{LinkConn, LinkRecv, LinkSend};
 use crate::problem::Problem;
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
@@ -197,9 +197,9 @@ pub enum ServerState {
 pub type Report = Arc<dyn Fn(ServerState) + Send + Sync>;
 
 pub struct Signal {
-    pub conn: Connection,
-    pub send: SendStream,
-    pub recv: RecvStream,
+    pub conn: LinkConn,
+    pub send: LinkSend,
+    pub recv: LinkRecv,
     /// 一次粘贴经中转最多传多少（剪贴板里的文件，见 `airhand_proto::files`）：`None` 不限
     pub file_limit: Option<u64>,
     /// 连服务器的 endpoint：直连也用它（同一个 socket，见模块说明的"直连"）
@@ -303,7 +303,7 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 /// 连上了的一个地址：endpoint、打洞用的句柄、连接、对方证书的指纹
-type Attempt = (Endpoint, Punch, Connection, [u8; 32]);
+type Attempt = (Endpoint, Punch, LinkConn, [u8; 32]);
 
 /// 连上服务器的一个地址（QUIC + TLS）
 async fn attempt(
@@ -329,7 +329,7 @@ async fn attempt(
         .lock()
         .unwrap()
         .ok_or_else(|| anyhow!("{addr} didn't present a certificate"))?;
-    Ok((endpoint, punch, conn, fp))
+    Ok((endpoint, punch, LinkConn::Quic(conn), fp))
 }
 
 /// Happy Eyeballs（RFC 8305）：按顺序每隔 250 ms 多试一个地址（前一个失败了马上试下一个），
@@ -451,7 +451,7 @@ async fn handshake(
         }
         .into());
     }
-    let family = crate::direct::canonical(conn.remote_address()).is_ipv4();
+    let family = crate::direct::canonical(conn.remote_address()?).is_ipv4();
     let other: Vec<_> = addrs
         .into_iter()
         .map(crate::direct::canonical)

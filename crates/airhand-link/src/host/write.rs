@@ -13,7 +13,7 @@ use airhand_proto::datagram;
 use airhand_proto::media::VideoHeader;
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use quinn::{SendDatagramError, SendStream};
+use quinn::SendDatagramError;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -22,6 +22,7 @@ use tracing::debug;
 use super::queue::LaneReceiver;
 use crate::audio::Bundler;
 use crate::lanes::open_lane;
+use crate::link_conn::{LinkError, LinkSend};
 use crate::paths::{Paths, send_datagram};
 use crate::secure::Sealer;
 use crate::tasks::try_join_all;
@@ -31,8 +32,8 @@ use crate::transport::{WRITE_TIMEOUT, seal, write_lane};
 pub(super) struct Writers {
     pub session_id: u64,
     pub paths: Paths,
-    pub control: (SendStream, LaneReceiver, Sealer),
-    pub bulk: (SendStream, LaneReceiver, Sealer),
+    pub control: (LinkSend, LaneReceiver, Sealer),
+    pub bulk: (LinkSend, LaneReceiver, Sealer),
     /// 画面的每一路（第 `i` 项是第 `i` 路）
     pub video: Vec<(Arc<FrameStreams>, mpsc::Receiver<Bytes>, Sealer)>,
     pub audio: (mpsc::Receiver<Bytes>, Sealer),
@@ -77,10 +78,14 @@ const MAX_FRAME_STREAMS: usize = 4 * crate::flow::MAX_WINDOW as usize;
 
 /// 在途的帧流（见模块说明）：按发出的先后，带着帧序号
 #[derive(Default)]
-pub(crate) struct FrameStreams(Mutex<VecDeque<(u32, SendStream)>>);
+pub(crate) struct FrameStreams(Mutex<VecDeque<(u32, LinkSend)>>);
 
 impl FrameStreams {
-    fn add(&self, seq: u32, s: SendStream) {
+    fn add<S>(&self, seq: u32, s: S)
+    where
+        S: Into<LinkSend>,
+    {
+        let s = s.into();
         let mut q = self.0.lock().unwrap();
         if q.len() == MAX_FRAME_STREAMS {
             q.pop_front();
@@ -100,7 +105,10 @@ impl FrameStreams {
     }
 
     #[cfg(test)]
-    pub(crate) fn add_for_test(&self, seq: u32, s: SendStream) {
+    pub(crate) fn add_for_test<S>(&self, seq: u32, s: S)
+    where
+        S: Into<LinkSend>,
+    {
         self.add(seq, s);
     }
 
@@ -173,14 +181,14 @@ async fn write_frames(
                 }
                 Err(e) => {
                     debug!(stream, "writing video to the direct path failed: {e:#}");
-                    paths.report_broken(&conn);
+                    paths.report_broken(&conn)?;
                 }
             }
         }
         let mut s = open_lane(paths.relay(), session_id, lane).await?;
         match write_frame(&mut s, sealed, Instant::now() + WRITE_TIMEOUT).await {
             Ok(()) => streams.add(seq, s),
-            Err(e) if paths.relay().close_reason().is_some() => return Err(e),
+            Err(e) if paths.relay().close_reason()?.is_some() => return Err(e),
             Err(e) => debug!(stream, seq, "a video frame couldn't be written: {e:#}"),
         }
     }
@@ -190,7 +198,7 @@ async fn write_frames(
 /// 往一条帧流写完这一帧、结束这条流，最多等到 `deadline`。写不完就 reset：没发出去的丢掉、不再重传。
 /// 只是丢掉流句柄的话 quinn 会正常结束它：已经排进去的半帧照样在（卡住了的）路上发完，对方读到半截就结束了，
 /// 白占一份带宽
-async fn write_frame(s: &mut SendStream, sealed: Bytes, deadline: Instant) -> Result<()> {
+async fn write_frame(s: &mut LinkSend, sealed: Bytes, deadline: Instant) -> Result<()> {
     let written = match tokio::time::timeout_at(deadline, s.write_chunk(sealed)).await {
         Ok(r) => r.map_err(anyhow::Error::from),
         Err(_) => Err(anyhow::anyhow!("timed out writing a video frame")),
@@ -226,7 +234,8 @@ async fn write_audio(
         let d = sealer.seal_datagram(session_id, datagram::AUDIO, &plain)?;
         match send_datagram(conn, Bytes::from(d), AUDIO_WAIT).await {
             Ok(()) => {}
-            Err(SendDatagramError::ConnectionLost(e)) if direct.is_none() => return Err(e.into()),
+            Err(LinkError::QuicDatagram(SendDatagramError::ConnectionLost(e)))
+                if direct.is_none() => return Err(e.into()),
             // 直连断了（直连任务会把路改回中转）、发送缓冲满了：这一包丢了就丢了
             Err(e) => debug!("dropped an audio packet: {e}"),
         }

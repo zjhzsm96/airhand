@@ -15,6 +15,7 @@ use tracing::debug;
 
 use super::Inner;
 use crate::lanes::LaneStreams;
+use crate::link_conn::LinkRecv;
 use crate::secure::Opener;
 use crate::wire::{WireError, read_packet};
 
@@ -482,12 +483,35 @@ pub(super) async fn accept(inner: Arc<Inner>, mut files: LaneStreams) {
         tokio::select! {
             s = files.recv() => match s {
                 Some(s) => {
-                    tasks.spawn(receive(inner.clone(), s.recv));
+                    match into_quic(s.recv) {
+                        Ok(recv) => {
+                            tasks.spawn(receive(inner.clone(), recv));
+                        }
+                        Err(error) => {
+                            tracing::warn!("can't receive a clipboard file over this transport: {error}");
+                        }
+                    }
                 }
                 None => break,
             },
             Some(_) = tasks.join_next() => {}
         }
+    }
+}
+
+fn into_quic(mut recv: LinkRecv) -> std::io::Result<RecvStream> {
+    if recv.as_quic().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "file transfer requires QUIC",
+        ));
+    }
+    match recv {
+        LinkRecv::Quic(recv) => Ok(recv),
+        LinkRecv::Tcp(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "file transfer requires QUIC",
+        )),
     }
 }
 

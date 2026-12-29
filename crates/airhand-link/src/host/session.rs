@@ -886,7 +886,7 @@ mod tests {
         let (router, _h) = Router::start(&host);
         let (kick, _) = watch::channel(ByeReason::Kicked);
         let incoming = |session_id| Incoming {
-            conn: host.clone(),
+            conn: crate::link_conn::LinkConn::Quic(host.clone()),
             router: router.clone(),
             session_id,
             init: init.clone(),

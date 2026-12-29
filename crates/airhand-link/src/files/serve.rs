@@ -24,6 +24,7 @@ use tracing::debug;
 
 use super::{Inner, Provider, matches_offered_root};
 use crate::lanes::open_lane;
+use crate::link_conn::LinkSend;
 
 /// 最多留着这么多个本端的公告（最新的和之前的：对方可能还在从之前的那个复制）
 const KEEP_OFFERS: usize = 2;
@@ -398,6 +399,8 @@ enum Stop {
     Stopped(VarInt),
     /// 连接出了问题
     Broken,
+    /// 当前传输不支持文件流
+    Unsupported(std::io::Error),
 }
 
 impl From<FileError> for Stop {
@@ -437,6 +440,14 @@ async fn serve_one(
                 let _ = s.reset(code(reset::SOURCE));
             }
             inner.notice(&name, error);
+        }
+        Err(Stop::Unsupported(error)) => {
+            debug!(fetch, %error, "clipboard file transfer is unsupported");
+            inner.send(FileMsg::Failed {
+                fetch,
+                error: FileError::Io,
+            });
+            inner.notice(&name, FileError::Io);
         }
         // 中转说太大了（给的一方算过整个公告，一般到不了这里）
         Err(Stop::Stopped(c)) if c == code(reset::RELAY_LIMIT) => {
@@ -492,11 +503,11 @@ async fn send_file(
             inner.paths.relay().clone()
         }
     };
-    let s = stream.insert(
-        open_lane(&conn, inner.session_id, SessionLane::File)
-            .await
-            .map_err(|_| Stop::Broken)?,
-    );
+    let send = open_lane(&conn, inner.session_id, SessionLane::File)
+        .await
+        .map_err(|_| Stop::Broken)?;
+    let send = into_quic(send).map_err(Stop::Unsupported)?;
+    let s = stream.insert(send);
     write(s, Bytes::copy_from_slice(&req.fetch.to_le_bytes())).await?;
     let mut sealer = inner.keys.sealer(req.fetch);
     let mut pos = req.offset;
@@ -539,6 +550,22 @@ async fn write(s: &mut SendStream, b: Bytes) -> Result<(), Stop> {
         Ok(Ok(())) => Ok(()),
         Ok(Err(WriteError::Stopped(c))) => Err(Stop::Stopped(c)),
         _ => Err(Stop::Broken),
+    }
+}
+
+fn into_quic(mut send: LinkSend) -> std::io::Result<SendStream> {
+    if send.as_quic().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "file transfer requires QUIC",
+        ));
+    }
+    match send {
+        LinkSend::Quic(send) => Ok(send),
+        LinkSend::Tcp(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "file transfer requires QUIC",
+        )),
     }
 }
 

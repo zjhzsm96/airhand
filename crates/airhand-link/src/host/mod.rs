@@ -39,7 +39,6 @@ use airhand_proto::Role;
 use airhand_proto::session::ByeReason;
 use airhand_proto::signal::{ClientMsg, Peer, Reclaim, ServerMsg};
 use anyhow::{Result, anyhow, bail};
-use quinn::Connection;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
@@ -48,6 +47,7 @@ use crate::ServerState;
 pub use crate::direct::{DirectHub, HostLink};
 pub use crate::lanes::Router;
 use crate::net::{self, LinkConfig, Reconnect, Report};
+use crate::link_conn::{LinkConn, LinkError};
 use crate::tasks::OwnedTask;
 use crate::wire::{read_msg, write_msg};
 
@@ -101,7 +101,7 @@ pub trait HostEvents: Send + Sync + 'static {
 
 /// 有控制端要连进来（交给 `run` 的 `session`）
 pub struct Incoming {
-    pub conn: Connection,
+    pub conn: LinkConn,
     /// 这条服务器连接上的会话的通道、数据报从这里来
     pub router: Arc<Router>,
     pub session_id: u64,
@@ -204,7 +204,7 @@ where
     let Some(first) = first else {
         // 例如这个网络短时间内申请了太多新的控制码：服务器关闭连接时写明了原因
         match tokio::time::timeout(Duration::from_secs(2), sig.conn.closed()).await {
-            Ok(quinn::ConnectionError::ApplicationClosed(c)) => bail!(
+            Ok(LinkError::QuicConnection(quinn::ConnectionError::ApplicationClosed(c))) => bail!(
                 "the server refused to register: {}",
                 String::from_utf8_lossy(&c.reason)
             ),
@@ -234,7 +234,11 @@ where
     events.server(ServerState::Connected);
     // 控制端的通道和数据报按会话交给会话；控制端连过来的直连（见 crate::direct），建不了就只走中转
     let (router, _router) = Router::start(&sig.conn);
-    let direct = DirectHub::start(&sig.endpoint, &sig.punch, &sig.conn)
+    let direct = sig
+        .conn
+        .as_quic()
+        .map(|conn| DirectHub::start(&sig.endpoint, &sig.punch, conn))
+        .unwrap_or_else(|| Err(anyhow!("direct paths require QUIC")))
         .inspect_err(|e| warn!("direct paths are unavailable: {e:#}"))
         .ok();
 
@@ -279,7 +283,7 @@ where
                     info!(code, "the server changed this host's secret, old reconnect tokens are void");
                 }
                 Some(other) => warn!("ignoring server message: {other:?}"),
-                None => match sig.conn.close_reason() {
+                None => match sig.conn.close_reason()? {
                     Some(reason) => bail!(reason),
                     None => bail!("the server closed the control stream"),
                 },

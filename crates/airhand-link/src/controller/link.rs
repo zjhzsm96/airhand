@@ -6,10 +6,10 @@ use std::sync::Arc;
 use airhand_proto::SessionLane;
 use airhand_proto::handshake::PublicKey;
 use anyhow::Result;
-use quinn::{Connection, SendStream};
 
 use super::receiver::HostReceiver;
 use crate::lanes::{Feed, LaneStreams, Registration, Router, Via, first_stream, open_lane};
+use crate::link_conn::{LinkConn, LinkSend};
 use crate::merge::Merge;
 use crate::paths::{DatagramSender, Paths};
 use crate::secure::{FileKeys, Initiator, STEP_TIMEOUT, Sealer};
@@ -21,9 +21,9 @@ pub struct Established {
     pub peer: PublicKey,
     pub safety: String,
     /// 本端的控制通道（写的一半）和它的加密端（已经发出了确认，计数接着往下数）
-    pub control: (SendStream, Sealer),
+    pub control: (LinkSend, Sealer),
     /// 本端的大块通道
-    pub bulk: (SendStream, Sealer),
+    pub bulk: (LinkSend, Sealer),
     /// 会话的两条路：现在只有中转，直连通了由直连任务接上（见 [`crate::direct`]）
     pub paths: Paths,
     /// 发控制数据报（Ping、画面确认）
@@ -44,17 +44,21 @@ pub struct Established {
 
 /// 服务器批准了会话 `session_id`（发起时的握手是 `initiator`）：等被控端在控制通道上回答、做完握手、开好通道。
 /// 失败时的错误是 [`crate::Problem`]（对方身份变了、要配对码……，见 [`Initiator::finish`]）或者网络错误
-pub async fn establish(
+pub async fn establish<C>(
     router: &Arc<Router>,
-    conn: &Connection,
+    conn: &C,
     session_id: u64,
     initiator: Initiator,
-) -> Result<Established> {
+) -> Result<Established>
+where
+    C: Clone + Into<LinkConn>,
+{
+    let conn = conn.clone().into();
     let (mut inbox, registration) = router.register(session_id);
     let mut control_in = first_stream(&mut inbox.control, STEP_TIMEOUT).await?;
-    let mut control = open_lane(conn, session_id, SessionLane::Control).await?;
+    let mut control = open_lane(&conn, session_id, SessionLane::Control).await?;
     let done = initiator.finish(&mut control_in, &mut control).await?;
-    let bulk = open_lane(conn, session_id, SessionLane::Bulk).await?;
+    let bulk = open_lane(&conn, session_id, SessionLane::Bulk).await?;
     let mut secured = done.secured;
     let paths = Paths::new(conn.clone());
     let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);

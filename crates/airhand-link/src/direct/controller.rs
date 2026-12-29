@@ -178,6 +178,11 @@ pub(crate) async fn run(s: Session) {
         mut offers,
         answer,
     } = s;
+    let Some(relay) = paths.relay().as_quic().cloned() else {
+        warn!(session_id, "direct paths are unavailable: TCP transport does not support direct paths");
+        diagnostics.failed(PathState::Unavailable);
+        return;
+    };
     // 即使旧被控端仍发来提议，也不枚举地址、不回答、不打洞。
     if diagnostics.policy == RoutePolicy::RelayOnly {
         return;
@@ -202,7 +207,7 @@ pub(crate) async fn run(s: Session) {
             },
         };
         let (ours, families) =
-            candidates(&endpoint, &punch, paths.relay(), observed, offer.round).await;
+            candidates(&endpoint, &punch, &relay, observed, offer.round).await;
         diagnostics.begin(&offer, families);
         debug!(session_id, round = offer.round, ?ours, theirs = ?offer.addrs, "the host offers a direct path");
         let addrs = usable(&offer.addrs, &endpoint);

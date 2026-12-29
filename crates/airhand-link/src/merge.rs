@@ -53,7 +53,6 @@ use airhand_proto::SessionLane;
 use airhand_proto::media::{Kind, VideoHeader};
 use airhand_proto::session::VideoReport;
 use anyhow::{Context, Result, bail};
-use quinn::RecvStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -61,6 +60,7 @@ use tracing::debug;
 
 use crate::clock::now_us;
 use crate::lanes::{LaneStream, LaneStreams, Via};
+use crate::link_conn::LinkRecv;
 use crate::secure::{Opener, counter_of};
 use crate::wire::read_packet_watched;
 
@@ -572,7 +572,7 @@ impl Merge {
     }
 
     /// 加一条已经拿到的流（握手时在控制通道上读过的那条）
-    pub fn add(&mut self, recv: RecvStream, via: Via) -> Result<()> {
+    pub fn add(&mut self, recv: LinkRecv, via: Via) -> Result<()> {
         self.add_stream(LaneStream { recv, via })
     }
 
@@ -603,7 +603,7 @@ impl Merge {
         Ok(())
     }
 
-    fn read(&mut self, mut recv: RecvStream, source: Source) {
+    fn read(&mut self, mut recv: LinkRecv, source: Source) {
         let tx = self.tx.clone();
         let max = self.lane.max_frame_size();
         // 帧流读到一半时记下最后一次读到数据的时刻：大的帧还在一点一点地到，不是丢了
@@ -1125,7 +1125,7 @@ mod tests {
                 send.finish().unwrap();
             }
             tx.send(LaneStream {
-                recv: accept().await,
+                recv: LinkRecv::Quic(accept().await),
                 via: Via::Relay,
             })
             .unwrap();
@@ -1173,7 +1173,7 @@ mod tests {
         }
         send.finish().unwrap();
         tx.send(LaneStream {
-            recv: server.accept_uni().await.unwrap(),
+            recv: LinkRecv::Quic(server.accept_uni().await.unwrap()),
             via: Via::Relay,
         })
         .unwrap();
@@ -1197,7 +1197,7 @@ mod tests {
         let accept = async |tx: &mpsc::UnboundedSender<LaneStream>| {
             let recv = server.accept_uni().await.unwrap();
             tx.send(LaneStream {
-                recv,
+                recv: LinkRecv::Quic(recv),
                 via: Via::Relay,
             })
             .unwrap();

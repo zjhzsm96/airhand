@@ -14,6 +14,7 @@ use crate::audio::Bundler;
 use crate::lanes::Via;
 use crate::merge::Video;
 use crate::paths::{DatagramSender, Paths};
+use crate::link_conn::LinkSend;
 use crate::secure::Sealer;
 use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
@@ -27,7 +28,6 @@ use airhand_proto::terminal::{TermError, TermEvent};
 use airhand_proto::{MAX_STREAMS, datagram};
 use anyhow::Result;
 use bytes::Bytes;
-use quinn::SendStream;
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -578,9 +578,9 @@ impl Arrivals {
 
 pub(super) struct SessionIo {
     /// 控制通道：发送的一半、加密（已经发过确认，计数接着往下数）
-    pub control: (SendStream, Sealer),
+    pub control: (LinkSend, Sealer),
     /// 大块通道（剪贴板）：发送的一半、排着队的消息（编码好的）、加密
-    pub bulk: (SendStream, mpsc::Receiver<Bytes>, Sealer),
+    pub bulk: (LinkSend, mpsc::Receiver<Bytes>, Sealer),
     /// 往大块通道排消息（桌面版自己同步剪贴板时用）
     pub bulk_tx: mpsc::Sender<Bytes>,
     pub recv: HostReceiver,

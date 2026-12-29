@@ -18,11 +18,30 @@ use std::time::{Duration, Instant};
 use airhand_proto::{SessionHeader, SessionLane, datagram};
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use quinn::{Connection, RecvStream, SendStream};
+use quinn::{Connection, RecvStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::link_conn::{LinkConn, LinkRecv, LinkSend};
 use crate::tasks::OwnedTask;
+
+impl From<&Connection> for LinkConn {
+    fn from(conn: &Connection) -> Self {
+        Self::Quic(conn.clone())
+    }
+}
+
+impl From<RecvStream> for LinkRecv {
+    fn from(recv: RecvStream) -> Self {
+        Self::Quic(recv)
+    }
+}
+
+impl From<&LinkConn> for LinkConn {
+    fn from(conn: &LinkConn) -> Self {
+        conn.clone()
+    }
+}
 
 /// 东西从哪条路来（画面、声音走哪条路）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +53,7 @@ pub enum Via {
 
 /// 对方开过来的一条流
 pub struct LaneStream {
-    pub recv: RecvStream,
+    pub recv: LinkRecv,
     pub via: Via,
 }
 
@@ -118,7 +137,7 @@ impl Default for Inbox {
 
 impl Feed {
     /// 通道不再接收时通知对方停发。
-    fn stream(&self, lane: SessionLane, recv: RecvStream, via: Via) {
+    fn stream(&self, lane: SessionLane, recv: LinkRecv, via: Via) {
         let s = LaneStream { recv, via };
         if let Err(mpsc::error::SendError(s)) = self.lanes[lane.number() as usize].send(s) {
             stop(s.recv);
@@ -139,17 +158,21 @@ impl Feed {
     }
 }
 
-fn stop(mut recv: RecvStream) {
+fn stop(mut recv: LinkRecv) {
     let _ = recv.stop(0u32.into());
 }
 
 /// 开一条本端发的通道：一条单向流，开头写好会话头。开流、写会话头各最多等 [`HEADER_TIMEOUT`]
 /// （写会话头也会被流量控制挡住）；会话头没写完就 reset 这条流
-pub async fn open_lane(
-    conn: &Connection,
+pub async fn open_lane<C>(
+    conn: C,
     session_id: u64,
     lane: SessionLane,
-) -> Result<SendStream> {
+) -> Result<LinkSend>
+where
+    C: Into<LinkConn>,
+{
+    let conn = conn.into();
     let mut send = tokio::time::timeout(HEADER_TIMEOUT, conn.open_uni())
         .await
         .context("timed out opening a session lane")??;
@@ -166,7 +189,7 @@ pub async fn open_lane(
 }
 
 /// 对方在这条通道上开的第一条流（中转上的那条）。握手用：那时还没有直连
-pub async fn first_stream(lane: &mut LaneStreams, wait: Duration) -> Result<RecvStream> {
+pub async fn first_stream(lane: &mut LaneStreams, wait: Duration) -> Result<LinkRecv> {
     let s = tokio::time::timeout(wait, lane.recv())
         .await
         .context("the peer didn't open its lane")?
@@ -175,7 +198,7 @@ pub async fn first_stream(lane: &mut LaneStreams, wait: Duration) -> Result<Recv
 }
 
 /// 读一条流开头的会话头；读不出来（超时、不是会话头）就叫对方别发了
-async fn header(mut recv: RecvStream) -> Option<(SessionHeader, RecvStream)> {
+async fn header(mut recv: LinkRecv) -> Option<(SessionHeader, LinkRecv)> {
     let mut b = [0u8; SessionHeader::LEN];
     let read = tokio::time::timeout(HEADER_TIMEOUT, recv.read_exact(&mut b)).await;
     match read {
@@ -201,7 +224,7 @@ pub struct Router {
 #[derive(Default)]
 struct RouterState {
     sessions: HashMap<u64, Feed>,
-    early: VecDeque<(Instant, SessionHeader, RecvStream)>,
+    early: VecDeque<(Instant, SessionHeader, LinkRecv)>,
 }
 
 /// 会话在 [`Router`] 上的登记，丢掉时注销（之后来的流、数据报都不要了）
@@ -223,7 +246,11 @@ impl Drop for Registration {
 
 impl Router {
     /// 开始分发 `conn` 上对方的流和数据报。返回的任务丢掉时停止
-    pub fn start(conn: &Connection) -> (Arc<Self>, OwnedTask<()>) {
+    pub fn start<C>(conn: C) -> (Arc<Self>, OwnedTask<()>)
+    where
+        C: Into<LinkConn>,
+    {
+        let conn = conn.into();
         let router = Arc::new(Self {
             state: Mutex::default(),
         });
@@ -252,7 +279,7 @@ impl Router {
         (inbox, reg)
     }
 
-    fn stream(&self, h: SessionHeader, recv: RecvStream) {
+    fn stream(&self, h: SessionHeader, recv: LinkRecv) {
         let mut st = self.state.lock().unwrap();
         if let Some(feed) = st.sessions.get(&h.session_id) {
             return feed.stream(h.lane, recv, Via::Relay);
@@ -281,7 +308,7 @@ impl Router {
         }
     }
 
-    async fn run(self: Arc<Self>, conn: Connection) {
+    async fn run(self: Arc<Self>, conn: LinkConn) {
         let mut headers = JoinSet::new();
         loop {
             tokio::select! {
@@ -315,9 +342,10 @@ pub async fn accept_direct(
     feed: Feed,
     first: Option<RecvStream>,
 ) {
+    let conn = LinkConn::Quic(conn);
     let mut headers = JoinSet::new();
     if let Some(recv) = first {
-        headers.spawn(header(recv));
+        headers.spawn(header(LinkRecv::Quic(recv)));
     }
     loop {
         tokio::select! {

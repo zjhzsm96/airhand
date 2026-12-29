@@ -110,7 +110,7 @@ use airhand_proto::terminal::{MAX_INPUT, Resume, TermRequest, TermSize};
 use airhand_proto::{MAX_SIGNAL_MSG, Role};
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
-use quinn::{Connection, Endpoint};
+use quinn::Endpoint;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -118,6 +118,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, info, warn};
 
 use crate::net::{self, LinkConfig, Reconnect, Report};
+use crate::link_conn::LinkConn;
 use crate::{Problem, ServerState};
 pub use link::{Established, establish};
 pub use receiver::{FromHost, HostReceiver};
@@ -461,7 +462,7 @@ pub struct ConnectOptions {
 
 #[derive(Clone)]
 struct Live {
-    conn: Connection,
+    conn: LinkConn,
     /// 连服务器的 endpoint：直连也从它发起（同一个 socket，见 [`crate::direct`]）
     endpoint: Endpoint,
     punch: direct::Punch,

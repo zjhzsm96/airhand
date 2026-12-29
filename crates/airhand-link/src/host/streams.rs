@@ -1090,8 +1090,14 @@ mod tests {
                 Arc::new(FrameStreams::default()),
             );
             for seq in 1..=4 {
-                frames.add_for_test(seq, client.open_uni().await.unwrap());
-                other.add_for_test(seq, client.open_uni().await.unwrap());
+                frames.add_for_test(
+                    seq,
+                    crate::link_conn::LinkSend::Quic(client.open_uni().await.unwrap()),
+                );
+                other.add_for_test(
+                    seq,
+                    crate::link_conn::LinkSend::Quic(client.open_uni().await.unwrap()),
+                );
             }
             let express = Express::new(|_| {}).with_frames(vec![other.clone(), frames.clone()]);
             // 平台还没接上：什么也不做
@@ -1226,7 +1232,7 @@ mod tests {
             // 对方写了东西，这边才接得到这条流
             frames_tx
                 .send(crate::lanes::LaneStream {
-                    recv: server.accept_uni().await.unwrap(),
+                    recv: crate::link_conn::LinkRecv::Quic(server.accept_uni().await.unwrap()),
                     via: Via::Relay,
                 })
                 .ok();
