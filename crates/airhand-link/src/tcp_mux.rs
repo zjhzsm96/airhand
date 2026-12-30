@@ -653,6 +653,17 @@ impl TcpMuxConnection {
         }
     }
 
+    pub async fn closed(&self) -> io::Error {
+        let mut closed = self.inner.closed_tx.subscribe();
+        if let Some(error) = self.inner.closed_error() {
+            return error;
+        }
+        let _ = closed.changed().await;
+        self.inner.closed_error().unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")
+        })
+    }
+
     pub fn stable_id(&self) -> usize {
         self.inner.stable_id
     }
@@ -1255,5 +1266,70 @@ mod tests {
         let mut message = [0; 6];
         recv.read_exact(&mut message).await.unwrap();
         assert_eq!(&message, b"duplex");
+    }
+
+    #[tokio::test]
+    async fn closed_waits_while_connection_is_alive() {
+        let (client, _server) = pair().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), client.closed())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_close_completes_closed_with_reason() {
+        let (client, _server) = pair().await;
+        let client = Arc::new(client);
+        let waiting = {
+            let client = client.clone();
+            tokio::spawn(async move { client.closed().await })
+        };
+
+        tokio::task::yield_now().await;
+        client.close();
+
+        let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(error.to_string(), "connection closed");
+    }
+
+    #[tokio::test]
+    async fn dropping_peer_completes_closed() {
+        let (client, server) = pair().await;
+        let waiting = tokio::spawn(async move { client.closed().await });
+
+        tokio::task::yield_now().await;
+        drop(server);
+
+        let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn stream_fin_and_drop_do_not_close_connection() {
+        let (client, server) = pair().await;
+        let mut send = client.open_uni().await.unwrap();
+        send.write_all(b"done").await.unwrap();
+        send.finish().await.unwrap();
+        let mut recv = server.accept_uni().await.unwrap();
+        assert_eq!(read_to_end(&mut recv).await.unwrap(), b"done");
+        drop(send);
+        drop(recv);
+
+        drop(client.open_uni().await.unwrap());
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), server.closed())
+                .await
+                .is_err()
+        );
     }
 }

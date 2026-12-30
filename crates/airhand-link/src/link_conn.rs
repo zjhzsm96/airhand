@@ -123,11 +123,11 @@ impl LinkConn {
         }
     }
 
-    /// Resolves when the connection closes; a TCP connection reports unsupported.
+    /// Resolves when the connection closes.
     pub async fn closed(&self) -> LinkConnError {
         match self {
             Self::Quic(conn) => LinkConnError::QuicConnection(conn.closed().await),
-            Self::Tcp(_) => unsupported("closed").into(),
+            Self::Tcp(conn) => LinkConnError::Io(conn.closed().await),
         }
     }
 
