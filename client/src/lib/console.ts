@@ -1,7 +1,7 @@
 // 控制台和控制端服务之间的连接，桌面版和网页版共用：两边只是 WebSocket 的地址不同
 // （backend/tauri.ts：本程序只监听 127.0.0.1 的服务；backend/web.ts：airhand-web），再加上各自的功能。
 //
-// 协议见 crates/airhand-link/src/console.rs。WebSocket、画面和声音的解码、绘制都在 Worker 里（console-worker.ts），
+// 协议见 crates/airhand-link/src/console.rs。WebSocket 和画面的解码、绘制都在 Worker 里（console-worker.ts），
 // 这里（主线程）只处理 JSON：
 // * 命令 `{"id", "cmd", ...参数}`；对会话的操作就是 Command。输入这类高频消息不带 id，不等回复。
 //   命令都经同一个 Worker、同一条 WebSocket，按调用的先后到达；
@@ -30,7 +30,6 @@ import { FILE_ERRORS, type LocalFiles } from "./files";
 function fileError(e: unknown): FileError {
   return typeof e === "string" && (FILE_ERRORS as string[]).includes(e) ? (e as FileError) : "io";
 }
-import type { AvSyncStats } from "./avsync";
 import type { FromWorker, ToWorker } from "./console-worker";
 import type { Area, EnhanceLevel } from "./enhance";
 import ConsoleWorker from "./console-worker?worker";
@@ -58,23 +57,15 @@ export interface ViewOutput {
   rivDecoders(codecs: Codec[]): void;
   /** 解出了画面（之前的解码问题没了） */
   recovered(): void;
-  /** 约每秒一次：平均解码耗时、音画同步 */
-  stats(decodeMs: number, sync: AvSyncStats): void;
+  /** 约每秒一次：平均解码耗时 */
+  stats(decodeMs: number): void;
 }
 
 /** 主线程对一个会话的画面（在 Worker 里）的操作 */
 export interface MediaView {
   readonly id: number;
-  /** 音画同步是否生效（开关打开且正在播放声音） */
-  setSync(on: boolean): void;
-  /** 声音输出：音频线程的端口（见 audio.ts）；null = 不播放 */
-  setAudio(port: MessagePort | null): void;
-  /** 本机麦克风：采集它的音频线程的端口（见 mic.ts），Worker 编码之后发给被控端；null = 不发 */
-  setMic(port: MessagePort | null): void;
   setCamera(generation: number, port: MessagePort | null): void;
   setScreenOutput(generation: number): void;
-  /** 声音时钟（见 avsync.ts）：`localMs` 是主线程 performance.now() 的时基 */
-  audioClock(hostUs: number, localMs: number, appliedMs: number): void;
   /** 请被控端给每一路画面编一个关键帧（例如刚切回这个会话）。和解码出错时 Worker 自己要的一起限流 */
   requestKeyframe(): void;
   /** 第 stream 路画面（多屏）画在 canvas 上：要看这一路之前交过去（之后主线程不能再画它） */
@@ -321,7 +312,7 @@ export class ConsoleLink {
         this.views.get(m.id)?.screenOutput(m.generation, m.state);
         return;
       case "stats":
-        this.views.get(m.id)?.stats(m.decodeMs, m.sync);
+        this.views.get(m.id)?.stats(m.decodeMs);
         return;
       case "fileData": {
         const r = this.reads.get(m.req);
@@ -522,14 +513,8 @@ export class ConsoleLink {
     this.post({ t: "view", id, canvas: offscreen }, [offscreen]);
     return {
       id,
-      setSync: (on) => this.post({ t: "sync", id, on }),
-      setAudio: (port) => this.post({ t: "audio", id, port }, port ? [port] : []),
-      setMic: (port) => this.post({ t: "mic", id, port }, port ? [port] : []),
       setCamera: (generation, port) => this.post({ t: "camera", id, generation, port }, port ? [port] : []),
       setScreenOutput: (generation) => this.post({ t: "screenOutput", id, generation }),
-      // Worker 的 performance.now() 从它自己创建时算起：换成绝对时间交过去
-      audioClock: (hostUs, localMs, appliedMs) =>
-        this.post({ t: "clock", id, hostUs, at: performance.timeOrigin + localMs, appliedMs }),
       requestKeyframe: () => this.post({ t: "keyframe", id }),
       addCanvas: (stream, canvas, firstSeq) => {
         const offscreen = canvas.transferControlToOffscreen();

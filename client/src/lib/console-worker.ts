@@ -1,21 +1,17 @@
-// 控制台的 Worker：和控制端服务之间的 WebSocket，画面的解码（WebCodecs）和绘制（OffscreenCanvas），声音的解码。
-// 主线程（console.ts）只处理 JSON 和界面，它忙的时候画面、确认和声音照样走。
-// macOS 单屏低延迟模式可由 Rust 直接接管视频和确认，Worker 继续负责声音、输入和渲染路径切换。
+// 控制台的 Worker：和控制端服务之间的 WebSocket，以及画面的解码（WebCodecs）和绘制（OffscreenCanvas）。
+// 主线程（console.ts）只处理 JSON 和界面，它忙的时候画面和确认照样走。
+// macOS 单屏低延迟模式可由 Rust 直接接管视频和确认，Worker 继续负责输入和渲染路径切换。
 //
 // 协议见 crates/airhand-link/src/console.rs。文本消息原样交给主线程；二进制是 `ch u32 LE | 媒体包`（media.ts），
-// 按 ch 交给会话的画面（View）：画面一到就确认（ack.ts）再解码，声音解码后直接交给音频线程，光标交给主线程（它要改 CSS）。
+// 按 ch 交给会话的画面（View）：画面一到就确认（ack.ts）再解码，光标交给主线程（它要改 CSS）。
 // 同时看对方的好几个显示器时（多屏）一个会话有好几路画面：每一路一个 canvas、一个解码器（VideoPlayer），
 // 按画面包头里的第几路交给它，确认、要关键帧也各路各算各的。
-// 本机麦克风的声音从音频线程直接送到这里（mic-encoder.ts），编码之后发给控制端服务（二进制，见 media.ts 的 micMessage）。
 import { AckCoalescer, ackMessage } from "./ack";
 import type { CameraState, Codec } from "./api";
 import { ScreenOutput, WebcamEncoder } from "./usb-video";
-import { AudioStream } from "./audio-decoder";
-import { AvSync, type AvSyncStats } from "./avsync";
 import type { Area, EnhanceLevel } from "./enhance";
 import type { VideoRect } from "./console";
 import * as media from "./media";
-import { MicEncoder } from "./mic-encoder";
 import { VideoPlayer } from "./video";
 import { installRiv } from "./riv";
 import { supportedWebDecoders } from "./codec";
@@ -49,16 +45,8 @@ export type ToWorker =
   | { t: "sid"; ch: number; sid: number }
   /** 会话结束了：ch 的包不再要 */
   | { t: "unbind"; ch: number }
-  /** 音画同步开关 */
-  | { t: "sync"; id: number; on: boolean }
-  /** 声音输出（音频线程的端口，见 audio.ts）；null = 不播放 */
-  | { t: "audio"; id: number; port: MessagePort | null }
-  /** 本机麦克风（采集它的音频线程的端口，见 mic.ts）；null = 不发 */
-  | { t: "mic"; id: number; port: MessagePort | null }
   | { t: "camera"; id: number; generation: number; port: MessagePort | null }
   | { t: "screenOutput"; id: number; generation: number }
-  /** 声音时钟：被控端 hostUs 采集的声音在 at（performance.timeOrigin 时基的绝对时间，毫秒）被听到 */
-  | { t: "clock"; id: number; hostUs: number; at: number; appliedMs: number }
   /** 主线程要关键帧（例如刚切回这个会话）：每一路 */
   | { t: "keyframe"; id: number };
 
@@ -76,8 +64,8 @@ export type FromWorker =
   | { t: "undecodable"; id: number; codec: Codec; rivVideo?: Codec }
   | { t: "recovered"; id: number }
   | { t: "screenOutput"; id: number; generation: number; state: CameraState }
-  /** 约每秒一次：平均解码耗时（最慢的一路）、音画同步 */
-  | { t: "stats"; id: number; decodeMs: number; sync: AvSyncStats }
+  /** 约每秒一次：平均解码耗时（最慢的一路） */
+  | { t: "stats"; id: number; decodeMs: number }
   /** 被控端复制的文件的一块（回答 remoteRead 的 req）：err 是 FileError 的编号，0xffffffff 是没有错误 */
   | { t: "fileData"; req: number; err: number; data: Uint8Array };
 
@@ -128,16 +116,9 @@ interface Screen {
   seen: boolean;
 }
 
-/** 一个会话的画面（每一路一个）和声音 */
+/** 一个会话的画面（每一路一个） */
 class View {
   readonly id: number;
-  readonly sync = new AvSync();
-  readonly audio = new AudioStream();
-  /** 本机麦克风：编好的声音包发给控制端服务（还没连上、不知道 sid 时丢掉） */
-  readonly mic = new MicEncoder((pkt) => {
-    const sid = this.chan?.sid;
-    if (sid != null) send(media.micMessage(sid, pkt));
-  });
   /** 每一路画面（主线程交过来 canvas 的那几路） */
   readonly screens = new Map<number, Screen>();
   /** 现在显示的连接 */
@@ -157,7 +138,6 @@ class View {
     const video = new VideoPlayer({
       canvas,
       ctx: canvas.getContext("2d", { alpha: false, desynchronized: true })!,
-      sync: this.sync,
       requestKeyframe: () => this.requestKeyframe(stream),
       unsupported: (codec, rivVideo) => post({ t: "undecodable", id, codec, rivVideo }),
       recovered: () => post({ t: "recovered", id }),
@@ -169,20 +149,12 @@ class View {
     this.screens.set(stream, { video, keyAt: -Infinity, seen: false, firstSeq });
   }
 
-  /** 新的连接：解码器、缓冲、音画同步的测量都从头开始 */
+  /** 新的连接：解码器和缓冲从头开始 */
   reset() {
     for (const s of this.screens.values()) {
       s.video.reset();
       s.seen = false;
     }
-    this.audio.reset();
-    this.sync.reset();
-  }
-
-  /** 音画同步的输入变了：声音要不要额外等画面 */
-  updateSync() {
-    const extra = this.sync.update(performance.now());
-    if (extra !== null) this.audio.setExtraDelay(extra);
   }
 
   /** 请被控端给第 stream 路编一个关键帧：所有的请求都经过这里限流（每一路各算各的）；还没连上（不知道 sid）时不要 */
@@ -207,7 +179,7 @@ let ws: WebSocket | null = null;
 const views = new Map<number, View>();
 const chans = new Map<number, Chan>();
 
-// 仅开发模式：方便用 DevTools / 自动化脚本查看画面的状态（例如 scripts/measure-avsync.mjs），和页面的 __airhand 一样
+// 仅开发模式：方便用 DevTools / 自动化脚本查看画面的状态，和页面的 __airhand 一样
 if (import.meta.env.DEV) Object.assign(self, { __airhand: { views } });
 
 function post(m: FromWorker, transfer: Transferable[] = []) {
@@ -302,11 +274,6 @@ function onBinary(buf: ArrayBuffer) {
       }
       break;
     }
-    case media.AUDIO: {
-      const a = media.audioHeader(dv);
-      view.audio.push(a.start, a.captureUs, media.payload(pkt, dv));
-      break;
-    }
     case media.CURSOR:
       post({ t: "cursor", id: view.id, pkt }, [buf]);
       break;
@@ -387,7 +354,7 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
   }
   const view = views.get(m.id);
   if (!view) {
-    if (m.t === "audio" || m.t === "mic" || m.t === "camera") m.port?.close();
+    if (m.t === "camera") m.port?.close();
     return;
   }
   switch (m.t) {
@@ -423,21 +390,7 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
     case "drop":
       if (view.chan) unbind(view.chan.ch);
       for (const s of view.screens.values()) s.video.dispose();
-      view.audio.setPort(null);
-      view.mic.setPort(null);
       views.delete(m.id);
-      return;
-    case "sync":
-      // 不生效时排着的画面马上显示，声音也不再为画面额外等
-      view.sync.enabled = m.on;
-      if (!m.on) for (const s of view.screens.values()) s.video.flush();
-      view.updateSync();
-      return;
-    case "audio":
-      view.audio.setPort(m.port);
-      return;
-    case "mic":
-      view.mic.setPort(m.port);
       return;
     case "camera":
       view.camera?.close();
@@ -454,10 +407,6 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
           (state) => post({ t: "screenOutput", id: m.id, generation: m.generation, state }));
       }
       return;
-    case "clock":
-      view.sync.onAudioClock(m.hostUs, m.at - performance.timeOrigin, m.appliedMs);
-      view.updateSync();
-      return;
     case "keyframe":
       for (const [stream, s] of view.screens) if (stream === 0 || s.seen) view.requestKeyframe(stream);
       return;
@@ -469,6 +418,6 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
 
 setInterval(() => {
   for (const v of views.values()) {
-    if (v.chan) post({ t: "stats", id: v.id, decodeMs: v.decodeMs, sync: v.sync.stats() });
+    if (v.chan) post({ t: "stats", id: v.id, decodeMs: v.decodeMs });
   }
 }, STATS_MS);

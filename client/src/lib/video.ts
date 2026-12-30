@@ -1,10 +1,9 @@
-// 一个会话的画面（在 Worker 里，见 console-worker.ts）：WebCodecs 解码器、音画同步的推迟队列、绘制到 OffscreenCanvas。
+// 一个会话的画面（在 Worker 里，见 console-worker.ts）：WebCodecs 解码器、帧队列、绘制到 OffscreenCanvas。
 // 连接、重连和编码格式的协商在主线程的 RemoteSession 里。
 //
 // 本地缩小或开启画面增强时，按显示大小在显卡上重采样、按需锐化（见 enhance.ts）。
 // 最后一帧留着：显示区域变了、开关增强时画面静止也能马上重画。
 import type { Codec } from "./api";
-import type { AvSync } from "./avsync";
 import { annexBToAvc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc } from "./codec.ts";
 import { enhance as enhanceFrame, renderPlan, type Area, type EnhanceLevel } from "./enhance.ts";
 import { imageSize, type VideoImage } from "./fit.ts";
@@ -17,14 +16,11 @@ interface PendingVideo {
   seq: number;
   width: number;
   height: number;
-  hostUs: number;
   data: Uint8Array;
-  due: number;
 }
 interface VideoOptions {
   canvas: OffscreenCanvas;
   ctx: OffscreenCanvasRenderingContext2D;
-  sync: AvSync;
   requestKeyframe(): void;
   unsupported(codec: Codec, rivVideo?: Codec): void;
   recovered(): void;
@@ -141,23 +137,19 @@ export class VideoPlayer {
 
   /** 一个画面包：头 + 码流（见 media.ts） */
   push(h: VideoHeader, data: Uint8Array) {
-    const hostUs = h.captureUs;
     const v: PendingVideo = {
-      key: h.key, codec: h.codec, seq: h.seq, width: h.width, height: h.height, hostUs, data, due: 0,
+      key: h.key, codec: h.codec, seq: h.seq, width: h.width, height: h.height, data,
     };
     // 恢复帧或切换编码不等已经过时的 RIV 窗口出图，旧回调会被 closeDecoder 拦下。
     if (v.key && this.rivPending !== null) this.reset();
     if (v.key) this.waitKey = false;
     else if (this.waitKey) { this.options.requestKeyframe(); return; }
-    const now = performance.now();
-    v.due = this.options.sync.onVideo(hostUs, now, this.decodeAvg);
     this.pump();
-    if (this.rivPending === null && this.queue.length === 0 && v.due <= now + 1) { this.decode(v); return; }
+    if (this.rivPending === null && this.queue.length === 0) { this.decode(v); return; }
     this.queue.push(v);
     this.queuedBytes += v.data.byteLength;
-    // RIV 在 Worker 内串行提交，不能只看 WebCodecs 的队列。音画同步时只算已经到期的帧。
-    const behind = this.rivPending !== null && this.queue.length > MAX_DECODING &&
-      this.queue[this.queue.length - MAX_DECODING - 1].due <= now + 1;
+    // RIV 在 Worker 内串行提交，不能只看 WebCodecs 的队列。
+    const behind = this.rivPending !== null && this.queue.length > MAX_DECODING;
     if (behind || this.queue.length > MAX_QUEUED || this.queuedBytes > MAX_BYTES) {
       // Do not burst 120 stale frames into the decoder after a stalled UI.
       // 高帧率下可能在首图超时前就排满。下一次刷新直接用软件解；两条路径都
@@ -174,8 +166,7 @@ export class VideoPlayer {
   private pump = () => {
     clearTimeout(this.timer);
     this.timer = undefined;
-    const now = performance.now();
-    while (this.rivPending === null && this.queue.length && this.queue[0].due <= now + 1) {
+    while (this.rivPending === null && this.queue.length) {
       const v = this.queue.shift()!;
       this.queuedBytes -= v.data.byteLength;
       this.decode(v);
@@ -184,10 +175,9 @@ export class VideoPlayer {
   };
   private schedule() {
     if (this.rivPending !== null || this.timer !== undefined || !this.queue.length) return;
-    this.timer = setTimeout(this.pump, Math.max(0, this.queue[0].due - performance.now()));
+    this.timer = setTimeout(this.pump, 0);
   }
   flush() {
-    for (const v of this.queue) v.due = 0;
     this.pump();
   }
 

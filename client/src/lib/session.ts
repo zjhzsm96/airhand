@@ -1,4 +1,4 @@
-// 远程会话：输入采集 + 光标同步 + 自动重连；画面和声音在控制台的 Worker 里解码、绘制（见 console.ts）。
+// 远程会话：输入采集 + 光标同步 + 自动重连；画面在控制台的 Worker 里解码、绘制（见 console.ts）。
 //
 // 性能要点：
 // * 画面是被控端打好的媒体包，经 WebSocket 原样进到 Worker（桌面版和网页版一样，零 JSON），
@@ -15,12 +15,9 @@
 // * 弹出窗口（可选）：多屏时可以把其中一个显示器放到单独的窗口里（本机也有好几个显示器时一个窗口放一个，各自全屏，
 //   见 popout.ts）。那一路画面的 canvas 换到那个窗口里，还是同一个 Worker 画；主窗口里拼的是剩下的几路，至少留一路；
 // * 本地缩小时在 Worker 里用显卡重采样；画面增强（可选）还会处理放大和锐化（见 enhance.ts）；
-// * 只有当前正在查看的会话播放声音，其余会话通知被控端停止采集声音；
-// * 本机麦克风（可选，默认关）：也只发给当前正在查看的会话，被控端放进它的虚拟麦克风（见 mic.ts）；
 // * 本机的手柄（对方说了能接时，默认开）：只交给正在操作的会话，对方插成虚拟的 Xbox 360 手柄，游戏让它震动时这里跟着震（见 gamepad.ts）；
 // * 防窥模式（Windows、macOS 被控端）：新建桌面时可按设备请求开启。实际状态由对方整台电脑共享，
 //   断线重连时带上本次的开关，不用它覆盖设备偏好；
-// * 音画同步（可选）：按采集时间把画面推迟到与声音对齐后再解码显示，见 avsync.ts（也在 Worker 里）。
 import {
   api,
   toProblem,
@@ -39,7 +36,6 @@ import {
   type SavedDevice,
   type SessionEvent,
   type SessionTarget,
-  type MicState,
   type CameraState,
   type Platform,
   type PrivacyState,
@@ -57,8 +53,6 @@ import {
 } from "./api";
 import { download as downloadFiles, LocalFiles } from "./files";
 import * as media from "./media";
-import { AudioOutput } from "./audio";
-import { MicCapture, type MicError } from "./mic";
 import { CameraCapture, type CameraError } from "./camera";
 import { ConnectionAttempt } from "./connection-attempt";
 import { extensionResolution, oriented, validVirtualLayout, type ExtensionChoice, type Orientation } from "./connection-form";
@@ -148,7 +142,7 @@ const GIVE_UP = new Set<Problem["kind"]>([
 /** 与服务器（网页版还有控制端服务）的连接断了：等重新连上再试，不计入重试次数 */
 const NO_SERVER = new Set<Problem["kind"]>(["notConnected", "serverLost", "serverUnreachable", "consoleLost"]);
 /** 不盖住其他提示，手动关闭后在这个标签里不再弹出。 */
-type TipKind = "awdl" | "windowsToGo" | "audioFailed";
+type TipKind = "awdl" | "windowsToGo";
 
 let nextId = 1;
 
@@ -208,30 +202,12 @@ export class RemoteSession implements GamepadTarget {
   notice: SessionNotice | null = null;
   /** 切换前后台或重连时，对方可能会再次上报同一问题。 */
   private readonly dismissedTips = new Set<TipKind>();
-  /** 被控端为什么采集不到声音（英文技术信息）；正常、或者没开声音时为 null */
-  audioError: string | null = null;
   settings: QualitySettings;
   scaleMode: ScaleMode = "fit";
   /** 本地缩放收到的画面；不改变画质设置 */
   zoom = 1;
   /** 双向同步剪贴板文本 */
   clipboardSync = true;
-  /** 播放远程声音（用户开关；实际只在当前查看的会话上播放） */
-  audioEnabled: boolean;
-  /** 对方报告本会话的静音请求，null = 还没收到或不支持。和本机播放、标签页前后台无关。 */
-  hostMute: boolean | null = null;
-  hostMuteFailed = false;
-  private hostMuteWanted: boolean;
-  /** 音画同步开关（用户设置；实际只在播放声音时生效） */
-  avSync = false;
-  /** 对方能不能接本机的麦克风（hello 之后对方会说）；对方的版本旧、还没说时为 null：不显示麦克风 */
-  micState: MicState | null = null;
-  /** 对方打不开虚拟麦克风的原因（英文技术信息） */
-  micDetail: string | null = null;
-  /** 把本机麦克风发给对方（用户开关，默认关；实际只在当前查看的会话上发） */
-  micEnabled = false;
-  /** 本机采集不了麦克风的原因（用户再打开时清掉） */
-  micError: MicError | null = null;
   /** 只属于本次连接；不写进设备偏好，不随重连恢复。 */
   cameraState: CameraState | null = null;
   cameraEnabled = false;
@@ -280,7 +256,7 @@ export class RemoteSession implements GamepadTarget {
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
   download: { done: number; total: number } | null = null;
-  /** 音画同步统计（约每秒更新） */
+  /** 兼容 SessionView 的旧状态展示；会话不再采集或更新音画同步数据。 */
   syncStats: AvSyncStats = { skewMs: null, videoDelayMs: 0, extraMs: 0 };
   retries = 0;
   /** 这个标签里连上过：之后重连凭证作废了（对方断开过所有控制端）就不再自动重连，见 connect */
@@ -301,7 +277,7 @@ export class RemoteSession implements GamepadTarget {
   version = 0;
   private listeners = new Set<() => void>();
 
-  /** 画面和声音（在 Worker 里） */
+  /** 画面（在 Worker 里） */
   private readonly view: MediaView;
   /** macOS 原生画面只占用主窗口的一个矩形。canvas 留在原位，继续负责布局和命中测试。 */
   private nativeRect: VideoRect | null = null;
@@ -332,9 +308,8 @@ export class RemoteSession implements GamepadTarget {
    * 对方插拔显示器时序号可能变
    */
   private wantName: string | null = null;
-  /** Worker 最近报告的平均解码耗时、音画同步状态（随下一次 stats 事件显示） */
+  /** Worker 最近报告的平均解码耗时 */
   private decodeMs = 0;
-  private videoSync: AvSyncStats = { skewMs: null, videoDelayMs: 0, extraMs: 0 };
   private readonly attempt = new ConnectionAttempt();
   private disposed = false;
   private retryTimer: number | undefined;
@@ -353,23 +328,11 @@ export class RemoteSession implements GamepadTarget {
   private onlineAt = -1;
 
 
-  // 声音：解码在 Worker 里，解出来的直接交给音频线程
-  readonly audio = new AudioOutput((port) => this.view.setAudio(port));
-  // 麦克风：音频线程采集到的直接交给 Worker 编码、发出去
-  private readonly mic = new MicCapture((port) => this.view.setMic(port));
   private foreground = false;
-  /** 当前是否已让被控端发送声音 */
-  private audioOn = false;
-  /** 当前是否已让被控端打开麦克风 */
-  private micOn = false;
-  /** 在采集本机的麦克风（打开中也算） */
-  private micCapturing = false;
   /** 本机的手柄现在交给这个会话（GamepadHub 认它） */
   private gamepadClaimed = false;
   /** 这次连接里已经提示过对方接不了手柄 */
   private gamepadTold = false;
-  /** 音画同步是否生效 */
-  private syncOn = false;
 
   // 布局
   private hostEl: HTMLElement | null = null;
@@ -429,8 +392,6 @@ export class RemoteSession implements GamepadTarget {
       this.extension = extension;
     }
     // 只在新建会话时应用默认值。重连时 start() 使用会话内的实际选择。
-    this.audioEnabled = !this.application && store.get().playRemoteSound;
-    this.hostMuteWanted = mode === "desktop" && saved?.autoHostMute === true;
     this.privacyWanted = mode === "desktop" && saved?.autoPrivacy === true;
     if (mode !== "desktop") this.clipboardSync = this.gamepadEnabled = false;
     this.code = code;
@@ -474,21 +435,14 @@ export class RemoteSession implements GamepadTarget {
         if (this.settings.codec === "riv") this.refreshCodec();
       },
       recovered: () => this.videoRecovered(),
-      stats: (decodeMs, sync) => {
+      stats: (decodeMs) => {
         if (!this.nativeRect) this.decodeMs = decodeMs;
-        this.videoSync = sync;
       },
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
     this.swapCtrlCommand = saved?.swapCtrlCommand ?? false;
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(mode === "desktop" ? saved?.mouse ?? "auto" : "desktop", false);
-    this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
-    this.audio.onUnsupported = () => {
-      this.notice = { kind: "noOpus" };
-      this.setAudioEnabled(false);
-    };
-    this.mic.onEnded = (error) => this.micFailed(error);
   }
 
   /**
@@ -581,13 +535,6 @@ export class RemoteSession implements GamepadTarget {
     this.cursorSlots.clear();
     // 在连接之前清掉旧提示：被控端紧跟在 Hello 后面发的提示可能比 connect 的返回值先到
     this.notice = null;
-    this.audioError = null;
-    this.hostMute = null;
-    this.hostMuteFailed = false;
-    // 新的会话：对方在 hello 之后重新说它能不能接麦克风，打开了的话那时再告诉它
-    this.micState = null;
-    this.micDetail = null;
-    this.micOn = false;
     this.cameraState = this.cameraError = this.screenState = null;
     // 防窥模式也一样：对方重新说。要不要在握手里就告诉它（下面的连接选项）
     this.privacyState = null;
@@ -604,12 +551,11 @@ export class RemoteSession implements GamepadTarget {
     this.syncGamepads();
     this.attemptAt = performance.now();
     let info;
-    // 开始时的画质、要不要声音、看哪几个显示器在端到端握手里就告诉对方：它一开始就按这个建编码器，
-    // 不用先建一个默认的再重建（重连时知道对方有哪些显示器；第一次连时不知道，对方先看主显示器）
+    // 开始时的画质、看哪几个显示器在端到端握手里就告诉对方（重连时知道对方有哪些显示器；
+    // 第一次连时不知道，对方先看主显示器）
     const sent = this.effectiveSettings();
     this.requestedCodec = sent.codec;
     this.requestedRivMask = sent.rivVideoMask;
-    const audio = this.audioEnabled && this.foreground;
     const view = this.extension ? [] : this.wantedView();
     this.placeCanvases(view.map((v) => v.display));
     this.sentView = null;
@@ -623,7 +569,7 @@ export class RemoteSession implements GamepadTarget {
           pairing: this.pairing,
           settings: sent,
           route: store.get().route,
-          audio,
+          audio: false,
           view,
           privacy: this.mode === "desktop" && this.privacyWanted,
           ...(this.extension && {
@@ -673,13 +619,6 @@ export class RemoteSession implements GamepadTarget {
     // 看哪几个显示器：对方按握手里的开始（空的是主显示器）。Hello 先到了的话，现在想看的可能已经不一样了
     if (view.length) this.sentView = view;
     this.updateView(true);
-    // 对方已经按握手里说的开始（或者没有开始）发声音；连接期间变了（例如切换了标签）再告诉对方
-    this.audioOn = audio;
-    if (audio) this.audio.enable();
-    this.applySyncState();
-    this.syncAudio();
-    // 静音能力可能比 connect 的返回值先到，拿到 sid 才能恢复请求。
-    if (this.hostMute === false && this.hostMuteWanted) this.setHostMute(true);
     this.syncVirtualDisplay();
     this.emit();
     this.onConnected?.(this);
@@ -733,8 +672,6 @@ export class RemoteSession implements GamepadTarget {
     if (this.disposed) return;
     this.sid = null;
     this.stopUsbVideo();
-    this.syncAudio();
-    this.syncMic();
     this.syncGamepads();
     this.closedReason = reason;
     clearTimeout(this.retryTimer);
@@ -820,8 +757,6 @@ export class RemoteSession implements GamepadTarget {
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
     this.sid = null;
     this.state = "closed";
-    this.audio.disable();
-    this.syncMic();
     this.syncGamepads();
     this.detach();
     for (const name of [...this.popouts.keys()]) this.dropPopout(name);
@@ -883,7 +818,6 @@ export class RemoteSession implements GamepadTarget {
           direct: ev.direct,
           route: ev.route,
         };
-        this.syncStats = this.videoSync;
         break;
       case "encoder":
         // 工具栏、画质面板显示的是第 0 路画面的编码器（各路的画质设置一样）
@@ -900,21 +834,6 @@ export class RemoteSession implements GamepadTarget {
         if (this.mode !== "desktop") return;
         this.annotationGeneration = ev.generation;
         if (!ev.generation) this.setAnnotating(false);
-        break;
-      case "hostMute": {
-        if (this.viewOnly || this.application) return;
-        const first = this.hostMute === null;
-        this.hostMute = ev.on;
-        this.hostMuteFailed = ev.failed;
-        if (first && this.hostMuteWanted && !ev.on) this.setHostMute(true);
-        else this.hostMuteWanted = ev.on;
-        break;
-      }
-      case "mic":
-        if (this.viewOnly) return;
-        this.micState = ev.state;
-        this.micDetail = ev.detail;
-        this.syncMic();
         break;
       case "camera":
         if (this.mode !== "desktop") return;
@@ -993,10 +912,10 @@ export class RemoteSession implements GamepadTarget {
         break;
       case "notice": {
         const n = ev.notice;
+        if (n.kind === "audioFailed" || n.kind === "audioRecovered") return;
         if (this.viewOnly && n.kind === "missingPermissions" && n.input && !n.screen) return;
-        if (n.kind === "captureRecovered" || n.kind === "audioRecovered") {
+        if (n.kind === "captureRecovered") {
           // 对方的问题自己恢复了：撤下对应的提示（别的提示不动）
-          if (n.kind === "audioRecovered") this.audioError = null;
           if (this.notice?.kind === RECOVERS[n.kind]) this.notice = null;
         } else if (n.kind === "missingPermissions" && !n.screen && !n.input) {
           // 对方把权限都打开了：撤下之前的权限提示
@@ -1006,9 +925,8 @@ export class RemoteSession implements GamepadTarget {
           this.notice = { kind: "androidNoInput" };
         } else if (n.kind === "awdl" && !n.active) {
           if (this.notice?.kind === "awdl") this.notice = null;
-        } else if (n.kind === "awdl" || n.kind === "windowsToGo" || n.kind === "audioFailed") {
+        } else if (n.kind === "awdl" || n.kind === "windowsToGo") {
           // 关闭的是黄条，不是声音菜单里的实时状态。
-          if (n.kind === "audioFailed") this.audioError = n.detail;
           if ((!this.notice || this.notice.kind === n.kind) && !this.dismissedTips.has(n.kind)) this.notice = n;
         } else {
           this.notice = n;
@@ -1036,8 +954,6 @@ export class RemoteSession implements GamepadTarget {
           // 对方主动断开：不自动重连
           this.sid = null;
           this.stopUsbVideo();
-          this.syncAudio();
-          this.syncMic();
           this.syncGamepads();
           this.closedReason = ev.reason;
           // 对方换了控制码 / 断开了所有控制端：凭证作废了（断开所有控制端时对方换了密钥），
@@ -1059,9 +975,9 @@ export class RemoteSession implements GamepadTarget {
     void this.link.command(c).catch(() => {});
   }
 
-  /** 音画同步当前是否生效（开关打开且正在播放声音） */
+  /** 音画同步功能已停用；保留供旧视图兼容。 */
   get syncActive(): boolean {
-    return this.syncOn;
+    return false;
   }
 
   private videoRecovered() {
@@ -1284,7 +1200,7 @@ export class RemoteSession implements GamepadTarget {
     this.nativeAvailable = false;
     if (this.disposed || this.nativeFailures > NATIVE_RETRY_MS.length || this.state !== "live" || this.sid === null ||
         this.mainVideo !== "active" || !this.interactive || !this.hostEl || this.application ||
-        this.syncOn || this.screenEnabled || this.popouts.size || this.streamCount !== 1 ||
+        this.screenEnabled || this.popouts.size || this.streamCount !== 1 ||
         this.canvasHome[0] || enhance !== "off") return this.stopNative();
     const r = this.canvases[0].getBoundingClientRect();
     const host = this.hostEl.getBoundingClientRect();
@@ -1700,14 +1616,12 @@ export class RemoteSession implements GamepadTarget {
     if (mode === "active" || previous === "paused") this.view.requestKeyframe();
   }
 
-  /** 是否为当前正在查看的会话（只有它播放声音、只有它收本机的麦克风） */
+  /** 是否为当前正在查看的会话 */
   setForeground(v: boolean) {
     if (this.foreground === v) return;
     this.foreground = v;
     if (!v) this.stopUsbVideo();
     if (this.virtualDisplayChoice?.follow) this.syncVirtualDisplay();
-    this.syncAudio();
-    this.syncMic();
     this.syncGamepads();
   }
 
@@ -1754,15 +1668,6 @@ export class RemoteSession implements GamepadTarget {
         this.emit();
       }
     }
-  }
-
-  /** 把本机麦克风发给对方（第一次打开时浏览器会问能不能用麦克风） */
-  setMicEnabled(v: boolean) {
-    if (this.viewOnly) return;
-    this.micEnabled = v;
-    if (v) this.micError = null;
-    this.syncMic();
-    this.emit();
   }
 
   setCameraEnabled(on: boolean) {
@@ -1938,91 +1843,6 @@ export class RemoteSession implements GamepadTarget {
       this.privacyDetail = null;
       this.privacyWarning = false;
     }
-    this.emit();
-  }
-
-  /** 正在把本机麦克风发给对方 */
-  get micLive(): boolean {
-    return this.micCapturing && this.micState === "ready";
-  }
-
-  /**
-   * 麦克风：开关打开、正在查看这个会话、对方能接（不是 unsupported）时告诉对方打开（对方没有设备、别人占着的时候
-   * 它会一直等着，能用了自动接上）；对方说 ready 时才采集本机的麦克风。不满足了就停止采集、告诉对方关掉（放开设备）
-   */
-  private syncMic() {
-    const want =
-      this.micEnabled && this.foreground && this.sid !== null && !this.disposed
-      && this.micState !== null && this.micState !== "unsupported";
-    if (want !== this.micOn && this.sid !== null) this.command({ cmd: "mic", sid: this.sid, enabled: want });
-    this.micOn = want;
-    const capture = want && this.micState === "ready";
-    if (capture === this.micCapturing) return;
-    this.micCapturing = capture;
-    if (!capture) {
-      this.mic.stop();
-      return;
-    }
-    this.mic.start().catch((e: unknown) => {
-      if (this.micCapturing) this.micFailed(typeof e === "string" ? (e as MicError) : "failed");
-    });
-  }
-
-  /** 本机采集不了麦克风：关掉开关（原因显示在麦克风的菜单里），用户再打开时重试 */
-  private micFailed(e: MicError) {
-    this.micCapturing = false;
-    this.mic.stop();
-    this.micError = e;
-    this.micEnabled = false;
-    this.syncMic();
-    this.emit();
-  }
-
-  setAudioEnabled(v: boolean) {
-    this.audioEnabled = v;
-    if (v && this.notice?.kind === "noOpus") this.notice = null;
-    this.syncAudio();
-    this.emit();
-  }
-
-  setHostMute(on: boolean) {
-    if (this.viewOnly || this.application || this.hostMute === null || this.disposed) return;
-    this.hostMuteWanted = on;
-    if (this.sid !== null) this.command({ cmd: "hostMute", sid: this.sid, on });
-  }
-
-  /** 音画同步开关：打开后画面会推迟到与声音对齐（操作反馈也会跟着变慢） */
-  setAvSync(v: boolean) {
-    this.avSync = v;
-    this.applySyncState();
-    this.emit();
-  }
-
-  /** 同步只在开关打开且正在播放声音时生效；不生效时排队的画面立即显示，声音也不再为画面额外等待 */
-  private applySyncState() {
-    this.syncOn = this.avSync && this.audioOn;
-    this.view.setSync(this.syncOn);
-    this.updateNative();
-  }
-
-  private syncAudio() {
-    const want = this.audioEnabled && this.foreground && this.sid !== null && !this.disposed;
-    if (want === this.audioOn) return;
-    this.audioOn = want;
-    if (want) this.audio.enable();
-    else this.audio.disable();
-    this.applySyncState();
-    // 关闭时也通知被控端停止采集，不占带宽
-    if (this.sid !== null) this.command({ cmd: "audio", sid: this.sid, enabled: want });
-    // 被控端不再采集，之前"无法采集声音"的状态也就作废了（再打开时它会重新报告）
-    if (!want) this.clearAudioError();
-  }
-
-  private clearAudioError() {
-    const shown = this.notice?.kind === "audioFailed";
-    if (this.audioError === null && !shown) return;
-    this.audioError = null;
-    if (shown) this.notice = null;
     this.emit();
   }
 
@@ -2412,11 +2232,10 @@ export class RemoteSession implements GamepadTarget {
       this.remoteFiles = null;
       this.resumeClipboard = this.clipboardSync;
       this.clipboardSync = false;
-      this.micEnabled = this.privacyWanted = this.hostMuteWanted = false;
-      this.micState = this.gamepadState = this.privacyState = this.hostMute = null;
+      this.privacyWanted = false;
+      this.gamepadState = this.privacyState = null;
       this.resetVirtualDisplays();
-      this.hostMuteFailed = this.privacyWarning = false;
-      this.syncMic();
+      this.privacyWarning = false;
       if (this.notice?.kind === "androidNoInput" || this.notice?.kind === "gamepadUnavailable"
         || (this.notice?.kind === "missingPermissions" && !this.notice.screen)) this.notice = null;
     } else {
@@ -2496,7 +2315,7 @@ export class RemoteSession implements GamepadTarget {
       return;
     }
     const kind = this.notice?.kind;
-    if (kind === "awdl" || kind === "windowsToGo" || kind === "audioFailed") this.dismissedTips.add(kind);
+    if (kind === "awdl" || kind === "windowsToGo") this.dismissedTips.add(kind);
     this.notice = null;
     this.emit();
   }
