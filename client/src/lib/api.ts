@@ -177,8 +177,11 @@ export interface Relay {
   name: string;
   server: string;
   fingerprint: string;
+  transport: Transport;
   remembered?: string | null;
 }
+
+export type Transport = "auto" | "quic" | "tcp";
 
 /** 中转服务器的设置（桌面版，与 Rust 的 config::ServerConfig 对应） */
 export interface ServerConfig {
@@ -187,6 +190,7 @@ export interface ServerConfig {
   server: string;
   /** 固定的证书指纹（64 位小写十六进制）；"" = 不固定，第一次连接时记住服务器的证书 */
   fingerprint: string;
+  transport: Transport;
   /** 没有固定指纹时，第一次连上这个服务器时记住的证书指纹（还没连上过时为 null） */
   remembered: string | null;
   /** 编译进程序的地址和指纹（恢复默认用） */
@@ -320,7 +324,7 @@ export interface ServerSettings {
    * 保存（写进 config.toml），本机的被控端和控制台马上用新的设置重新连接：和控制台之间的连接会断开一下，
    * 会话自己重试。返回换好之后的设置
    */
-  set(server: string, fingerprint: string): Promise<ServerConfig>;
+  set(server: string, fingerprint: string, transport: Transport): Promise<ServerConfig>;
   setRelays(relays: Relay[]): Promise<ServerConfig>;
   open(server: string): SessionLink & { dispose(): void };
 }

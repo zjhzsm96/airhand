@@ -233,7 +233,7 @@ let state: State = {
   devicesSaved: false,
   devicesSaveFailed: false,
   confirm: null,
-  servers: [{ ...idleRelay({ server: "", name: "", fingerprint: "" }), link: api }],
+  servers: [{ ...idleRelay({ server: "", name: "", fingerprint: "", transport: "auto" }), link: api }],
   selectedServer: "",
   savingServers: false,
   app: null,
@@ -322,8 +322,8 @@ function activeLinks(servers: RelayState[], selected: string, sessions: Session[
     }
     if (r.dispose && r.server !== selected && !sessions.some((s) => s.server === r.server)) {
       r.dispose();
-      const { name, server, fingerprint, remembered } = r;
-      return idleRelay({ name, server, fingerprint, remembered });
+      const { name, server, fingerprint, transport, remembered } = r;
+      return idleRelay({ name, server, fingerprint, transport, remembered });
     }
     return r;
   });

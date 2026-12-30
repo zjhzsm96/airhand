@@ -58,7 +58,7 @@ fn read(doc: &DocumentMut) -> Vec<Relay> {
             continue;
         };
         let transport = match table.get("transport").and_then(Item::as_str) {
-            None => Transport::Quic,
+            None => Transport::Auto,
             Some(value) => match Transport::parse(value) {
                 Some(transport) => transport,
                 None => continue,
@@ -263,7 +263,7 @@ server = "extra:4433"
         let list = read(&doc);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].server, "extra:4433");
-        assert_eq!(list[0].transport, Transport::Quic);
+        assert_eq!(list[0].transport, Transport::Auto);
     }
 
     #[test]

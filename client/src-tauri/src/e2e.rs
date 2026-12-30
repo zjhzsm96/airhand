@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use airhand_link::controller::{Established, FromHost, establish};
 use airhand_link::host::Router;
+use airhand_link::link_conn::LinkSend;
 use airhand_link::merge::Video;
 use airhand_link::net::Signal;
 use airhand_link::secure::{self, Identity, InitiatorParams, Sealer};
@@ -31,7 +32,7 @@ use crate::status;
 
 /// 控制通道（或者大块通道）的发送端：加密之后写进去
 struct Ctl {
-    send: quinn::SendStream,
+    send: LinkSend,
     sealer: Sealer,
 }
 

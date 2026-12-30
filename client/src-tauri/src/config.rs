@@ -48,10 +48,10 @@ pub mod relays;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
-/// 编译进程序的中转服务器地址 `host:port`（UDP），`config.toml` 里没有设置时使用。
+/// 编译进程序的中转服务器地址 `host:port`，`config.toml` 里没有设置时使用。
 pub const DEFAULT_SERVER: &str = match option_env!("AIRHAND_SERVER") {
     Some(v) => v,
-    None => "127.0.0.1:4433",
+    None => "121.43.68.31:54321",
 };
 
 /// 编译进程序的服务器证书 SHA-256 指纹（64 位十六进制，允许用 `:` 或空白分隔），`config.toml` 里没有设置时使用。
@@ -60,7 +60,7 @@ pub const DEFAULT_SERVER: &str = match option_env!("AIRHAND_SERVER") {
 /// * 为空：第一次连上服务器时记下它的指纹（`[server_trust]`），之后只认它。
 pub const DEFAULT_SERVER_FP: &str = match option_env!("AIRHAND_SERVER_FP") {
     Some(v) => v,
-    None => "",
+    None => "fac1d3e8bc8058dab8c72634d6b8afbb9d1026ef856eff28cf071e87f300c440",
 };
 
 // 指纹写错了在编译时就报错，而不是等到运行时连不上服务器（规则与 airhand_link::net::parse_fingerprint 相同）
@@ -170,7 +170,7 @@ pub struct Settings {
     pub server: String,
     /// 中转服务器证书指纹（`server_fp`），空字符串表示第一次连接时记下（见 [`FileTrust`]）。同上
     pub server_fp: String,
-    /// 中转传输方式（`transport`）：`quic` 或 `tcp`，默认 `quic`
+    /// 中转传输方式（`transport`）：`auto`、`quic` 或 `tcp`，默认 `auto`
     pub transport: Transport,
     /// 开机自动启动（`autostart`，Windows 安装版）。macOS 上以系统设置为准，这一项只是记录（见 [`autostart_default_pending`]）
     pub autostart: bool,
@@ -238,7 +238,7 @@ impl Default for Settings {
         Self {
             server: DEFAULT_SERVER.to_string(),
             server_fp: DEFAULT_SERVER_FP.to_string(),
-            transport: Transport::Quic,
+            transport: Transport::Auto,
             autostart: true,
             language: None,
             theme: crate::theme::Theme::default(),
@@ -381,7 +381,7 @@ fn parse(text: &str) -> Result<Settings> {
     if let Some(v) = doc.get("transport").and_then(Item::as_str) {
         match Transport::parse(v) {
             Some(transport) => s.transport = transport,
-            None => warn!("config.toml: unknown transport {v:?}, using quic"),
+            None => warn!("config.toml: unknown transport {v:?}, using auto"),
         }
     }
     if let Some(v) = doc.get("autostart").and_then(|v| v.as_bool()) {
@@ -546,7 +546,7 @@ impl ServerChoice {
         Ok(Self {
             server: server.to_string(),
             fingerprint,
-            transport: Transport::Quic,
+            transport: Transport::Auto,
         })
     }
 
@@ -691,7 +691,7 @@ fn put_server(doc: &mut DocumentMut, c: &ServerChoice) {
             server_fp_note,
         );
     }
-    if c.transport == Transport::Quic {
+    if c.transport == Transport::Auto {
         remove_setting(doc, "transport");
     } else {
         put_setting(
@@ -706,7 +706,7 @@ fn put_server(doc: &mut DocumentMut, c: &ServerChoice) {
 /// `server` 前面的说明（控制台里改的时候加上；模板里只有注释掉的示例）
 fn server_note() -> String {
     tr!(
-        "# 中转服务器地址 host:port（UDP），在主窗口的设置 → 服务器里修改时记下。删掉这一项就用编译进程序的地址\n",
+        "# 中转服务器地址 host:port，在主窗口的设置 → 服务器里修改时记下。删掉这一项就用编译进程序的地址\n",
         "# Relay server address host:port (UDP), saved when you change it in the main window's Settings → Server. Delete this line to use the address built into the program\n"
     )
 }
@@ -721,8 +721,8 @@ fn server_fp_note() -> String {
 
 fn transport_note() -> String {
     tr!(
-        "# 中转传输方式：quic（默认）或 tcp（TLS + TCP mux）\n",
-        "# Relay transport: quic (default) or tcp (TLS + TCP mux)\n"
+        "# 中转传输方式：auto（优先 QUIC，失败时回退 TCP）、quic（强制）或 tcp（强制，TLS + TCP mux）\n",
+        "# Relay transport: auto (prefer QUIC, fall back to TCP), quic (force), or tcp (force, TLS + TCP mux)\n"
     )
 }
 
@@ -821,7 +821,7 @@ fn template_windows(server: &str, fp: &str) -> String {
 # 这个文件由 Airhand 维护（保存控制码、开机自动启动、界面语言、主窗口的"我的设备"），手动修改的内容和注释都会保留。
 # 不小心删掉了也没关系：Airhand 会按默认配置重新生成，控制码和我的设备不会丢。
 
-# 中转服务器地址 host:port（UDP）。不设置时使用编译进程序的地址：{server}
+# 中转服务器地址 host:port。不设置时使用编译进程序的地址：{server}
 # 服务器地址和下面的证书指纹也可以在主窗口的设置 → 服务器里修改，马上生效
 # server = "relay.example.com:4433"
 
@@ -879,7 +879,7 @@ fn template_user(server: &str, fp: &str) -> String {
 # 不小心删掉了也没关系：Airhand 会按默认配置重新生成，控制码和我的设备不会丢。
 # 里面的控制码能用来控制电脑，所以只有你的账户能读写这个文件（权限 600），不要发给别人。
 
-# 中转服务器地址 host:port（UDP）。不设置时使用编译进程序的地址：{server}
+# 中转服务器地址 host:port。不设置时使用编译进程序的地址：{server}
 # 服务器地址和下面的证书指纹也可以在主窗口的设置 → 服务器里修改，马上生效
 # server = "relay.example.com:4433"
 
@@ -961,7 +961,7 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     }
     if let Some(v) = old.get("transport").and_then(Item::as_str)
         && let Some(transport) = Transport::parse(v)
-        && transport != Transport::Quic
+        && transport != Transport::Auto
     {
         put_setting(
             &mut doc,

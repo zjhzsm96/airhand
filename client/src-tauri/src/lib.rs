@@ -916,9 +916,11 @@ async fn set_server_config(
     state: tauri::State<'_, AppState>,
     server: String,
     fingerprint: String,
+    transport: airhand_link::Transport,
 ) -> Result<config::ServerConfig, Problem> {
-    let choice = config::ServerChoice::new(&server, &fingerprint)
+    let mut choice = config::ServerChoice::new(&server, &fingerprint)
         .map_err(|e| Problem::failed(format!("{e:#}")))?;
+    choice.transport = transport;
     if config::relays::contains(&config::relays::current(), &choice.server) {
         return Err(Problem::failed("duplicate relay server"));
     }
@@ -930,6 +932,7 @@ async fn set_server_config(
         state.send_to_service(winsvc::ipc::ToAgent::SetServer {
             server: choice.server.clone(),
             fingerprint: choice.fingerprint.clone(),
+            transport: choice.transport,
         })?;
         let applied = links.wait_for(|l| config::ServerChoice::of(l) == choice);
         if !matches!(

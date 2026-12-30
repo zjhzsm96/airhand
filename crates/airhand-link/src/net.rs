@@ -1,4 +1,4 @@
-//! QUIC 连接与信令握手（被控端与控制端共用）。
+//! 中转连接与信令握手（被控端与控制端共用；Auto 模式优先 QUIC，失败时回退 TCP）。
 //!
 //! # 服务器证书
 //!
@@ -45,6 +45,7 @@ use crate::problem::Problem;
 #[serde(rename_all = "lowercase")]
 pub enum Transport {
     #[default]
+    Auto,
     Quic,
     Tcp,
 }
@@ -52,6 +53,7 @@ pub enum Transport {
 impl Transport {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
             "quic" => Some(Self::Quic),
             "tcp" => Some(Self::Tcp),
             _ => None,
@@ -60,6 +62,7 @@ impl Transport {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Quic => "quic",
             Self::Tcp => "tcp",
         }
@@ -76,7 +79,7 @@ impl Transport {
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
 #[derive(Clone)]
 pub struct LinkConfig {
-    /// 中转服务器地址 `host:port`（UDP）
+    /// 中转服务器地址 `host:port`
     pub server: String,
     /// 怎样校验服务器的证书（见模块说明）
     pub trust: Trust,
@@ -159,7 +162,7 @@ impl LinkConfig {
             trust,
             name: name.into(),
             os: os.into(),
-            transport: Transport::Quic,
+            transport: Transport::Auto,
         })
     }
 
@@ -442,6 +445,8 @@ async fn connect_any(
 
 /// 连上服务器（QUIC + TLS，所有地址一起算）最多等这么久
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Auto 模式对 UDP/QUIC 的整体尝试时限，包含解析地址和 Happy Eyeballs 连接。
+const AUTO_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// 连接服务器并完成 Hello 握手。
 ///
@@ -482,24 +487,46 @@ async fn handshake(
 ) -> Result<Signal> {
     let expected = cfg.expected();
     let (endpoint, punch, conn, fp, observation) = match transport {
+        Transport::Auto => {
+            let quic = async {
+                let (addrs, sni) = resolve(&cfg.server).await?;
+                let (endpoint, punch, conn, fp) = connect_any(
+                    &cfg.server,
+                    addrs.clone(),
+                    sni.clone(),
+                    expected,
+                    mismatch.clone(),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>((endpoint, punch, conn, fp, (addrs, sni)))
+            };
+            match tokio::time::timeout(AUTO_CONNECT_TIMEOUT, quic).await {
+                Ok(Ok((endpoint, punch, conn, fp, observation))) => {
+                    info!(server = %cfg.server, transport = "quic", "connected to relay");
+                    (Some(endpoint), Some(punch), conn, fp, Some(observation))
+                }
+                Ok(Err(e)) if mismatch.load(Ordering::Relaxed) => return Err(e),
+                Err(_) if mismatch.load(Ordering::Relaxed) => {
+                    bail!("QUIC certificate fingerprint mismatch")
+                }
+                Ok(Err(e)) => {
+                    info!(server = %cfg.server, error = %e, "QUIC connection failed; falling back to TCP");
+                    connect_tcp(cfg, expected, mismatch.clone()).await?
+                }
+                Err(_) => {
+                    info!(server = %cfg.server, "QUIC connection timed out; falling back to TCP");
+                    connect_tcp(cfg, expected, mismatch.clone()).await?
+                }
+            }
+        }
         Transport::Quic => {
             let (addrs, sni) = resolve(&cfg.server).await?;
             let (endpoint, punch, conn, fp) =
                 connect_any(&cfg.server, addrs.clone(), sni.clone(), expected, mismatch).await?;
+            info!(server = %cfg.server, transport = "quic", "connected to relay");
             (Some(endpoint), Some(punch), conn, fp, Some((addrs, sni)))
         }
-        Transport::Tcp => {
-            let seen = Arc::new(Seen::default());
-            let (conn, _remote_addr, fp) = crate::tcp_tls::connect_tls(&cfg.server, expected, seen)
-                .await
-                .map_err(|e| {
-                    if matches!(&e, Problem::CertMismatch) {
-                        mismatch.store(true, Ordering::Relaxed);
-                    }
-                    anyhow!(e)
-                })?;
-            (None, None, LinkConn::Tcp(Arc::new(conn)), fp, None)
-        }
+        Transport::Tcp => connect_tcp(cfg, expected, mismatch).await?,
     };
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = ClientHello::new(role, cfg.name.clone(), cfg.os.clone());
@@ -557,6 +584,30 @@ async fn handshake(
         endpoint,
         punch,
     })
+}
+
+async fn connect_tcp(
+    cfg: &LinkConfig,
+    expected: Option<[u8; 32]>,
+    mismatch: Arc<AtomicBool>,
+) -> Result<(
+    Option<Endpoint>,
+    Option<Punch>,
+    LinkConn,
+    [u8; 32],
+    Option<(Vec<SocketAddr>, String)>,
+)> {
+    let seen = Arc::new(Seen::default());
+    let (conn, _remote_addr, fp) = crate::tcp_tls::connect_tls(&cfg.server, expected, seen)
+        .await
+        .map_err(|e| {
+            if matches!(&e, Problem::CertMismatch) {
+                mismatch.store(true, Ordering::Relaxed);
+            }
+            anyhow!(e)
+        })?;
+    info!(server = %cfg.server, transport = "tcp", "connected to relay");
+    Ok((None, None, LinkConn::Tcp(Arc::new(conn)), fp, None))
 }
 
 /// 主连接的映射由会话授权给出。仅在协商直连时，复用同一个 endpoint 从中转的另一
@@ -865,15 +916,98 @@ mod tests {
 
     #[test]
     fn transport_defaults_to_quic_and_parses_case_insensitively() {
-        assert_eq!(Transport::default(), Transport::Quic);
+        assert_eq!(Transport::default(), Transport::Auto);
+        assert_eq!(Transport::parse(" AUTO "), Some(Transport::Auto));
         assert_eq!(Transport::parse(" TCP "), Some(Transport::Tcp));
         assert_eq!(Transport::parse("QuIc"), Some(Transport::Quic));
         assert_eq!(Transport::parse("udp"), None);
         let cfg = LinkConfig::new("a:1", "", "n", "o").unwrap();
-        assert_eq!(cfg.transport, Transport::Quic);
-        assert_eq!(
-            cfg.with_transport(Transport::Tcp).transport,
-            Transport::Tcp
+        assert_eq!(cfg.transport, Transport::Auto);
+        assert_eq!(cfg.with_transport(Transport::Tcp).transport, Transport::Tcp);
+    }
+
+    #[tokio::test]
+    async fn auto_falls_back_to_tcp_when_the_udp_relay_is_unavailable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let fingerprint: [u8; 32] = Sha256::digest(cert.cert.der()).into();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap();
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mux = crate::tcp_tls::accept_tls(stream, acceptor).await.unwrap();
+            let (mut send, mut recv) = mux.accept_bi().await.unwrap();
+            let hello: ClientHello =
+                crate::wire::read_msg(&mut recv, MAX_SIGNAL_MSG, &mut Vec::new())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(hello.version, SIGNAL_VERSION);
+            crate::wire::write_msg(&mut send, &ServerHello::new(None))
+                .await
+                .unwrap();
+            let _ = wait.await;
+        });
+
+        let cfg = LinkConfig::new(
+            addr.to_string(),
+            &format_fingerprint(&fingerprint),
+            "test",
+            "test",
+        )
+        .unwrap();
+        let signal = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+        assert!(signal.endpoint.is_none());
+        assert!(signal.punch.is_none());
+        let _ = release.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_does_not_fall_back_to_tcp_on_a_quic_certificate_mismatch() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp.local_addr().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap();
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let udp =
+            Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), tcp_addr).unwrap();
+        let addr = udp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            assert!(udp.accept().await.unwrap().await.is_err());
+        });
+
+        let cfg = LinkConfig::new(addr.to_string(), &"00".repeat(32), "test", "test").unwrap();
+        assert!(matches!(
+            connect_signal(&cfg, Role::Controller, None).await,
+            Err(Problem::CertMismatch)
+        ));
+        server.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), tcp.accept())
+                .await
+                .is_err(),
+            "certificate mismatch must not start a TCP fallback"
         );
     }
 

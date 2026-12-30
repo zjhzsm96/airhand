@@ -7,7 +7,7 @@
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、GitHub 仓库、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
+import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type Transport, type UpdateChannel, type UpdateStatus } from "../lib/api";
 import { hostAction, trackAppearanceSave } from "../lib/actions";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
@@ -857,11 +857,13 @@ function ServerForm({ original, onCancel, onSaved }: {
   const [removing, setRemoving] = useState(false);
   const [address, setAddress] = useState("");
   const [fingerprint, setFingerprint] = useState("");
+  const [transport, setTransport] = useState<Transport>("auto");
   const busy = useStore((s) => s.savingServers);
   const [error, setError] = useState<Problem | null>(null);
   const addressId = useId();
   const fpId = useId();
   const nameId = useId();
+  const transportId = useId();
 
   useEffect(() => {
     let live = true;
@@ -877,6 +879,7 @@ function ServerForm({ original, onCancel, onSaved }: {
         setName(existing?.name ?? "");
         setAddress(original);
         setFingerprint(existing?.fingerprint ?? (original === c.server ? c.fingerprint : ""));
+        setTransport(existing?.transport ?? (original === c.server ? c.transport : "auto"));
       },
       (e) => live && setError(toProblem(e)),
     );
@@ -905,8 +908,9 @@ function ServerForm({ original, onCancel, onSaved }: {
   const duplicate = [cfg, ...cfg.relays].some((r) => r.server !== original && r.server.toLowerCase() === server.toLowerCase());
   const addressOk = validServer(address) && !duplicate;
   const fp = normalizeFingerprint(fingerprint);
-  const changed = server !== original || fp !== previous?.fingerprint || name.trim() !== previous?.name;
-  const isDefault = server === cfg.defaultServer && fp === cfg.defaultFingerprint;
+  const changed = server !== original || fp !== previous?.fingerprint ||
+    name.trim() !== previous?.name || transport !== (previous?.transport ?? "auto");
+  const isDefault = server === cfg.defaultServer && fp === cfg.defaultFingerprint && transport === "auto";
   // 没有固定指纹、还是这个服务器时，给看第一次连接时记住的证书（可以和服务器日志对一下，一键固定）
   const remembered = !fp && server === original ? previous?.remembered : null;
   const canSave = addressOk && fp !== null && changed && !busy;
@@ -919,9 +923,9 @@ function ServerForm({ original, onCancel, onSaved }: {
       if (remove) {
         onSaved(await settings.setRelays(cfg.relays.filter((r) => r.server !== original)));
       } else if (fp !== null && primary) {
-        onSaved(await settings.set(server, fp));
+        onSaved(await settings.set(server, fp, transport));
       } else if (fp !== null) {
-        const entry: Relay = { server, name: name.trim(), fingerprint: fp };
+        const entry: Relay = { server, name: name.trim(), fingerprint: fp, transport };
         const list = original ? cfg.relays.map((r) => r.server === original ? entry : r) : [...cfg.relays, entry];
         const select = !original || store.get().selectedServer === original;
         onSaved(await settings.setRelays(list), select ? server : undefined);
@@ -949,6 +953,18 @@ function ServerForm({ original, onCancel, onSaved }: {
         <input id={nameId} name="name" className="text-input" value={name} maxLength={60}
           autoComplete="off" autoFocus disabled={busy} onChange={(e) => setName(e.target.value)} />
       </div>}
+      <div className="field">
+        <label className="field-label" htmlFor={transportId}>{t("server.transport")}</label>
+        <select id={transportId} className="text-input" value={transport} disabled={busy}
+          onChange={(e) => {
+            const value = e.currentTarget.value;
+            if (value === "auto" || value === "quic" || value === "tcp") setTransport(value);
+          }}>
+          <option value="auto">{t("server.transport.auto")}</option>
+          <option value="quic">{t("server.transport.quic")}</option>
+          <option value="tcp">{t("server.transport.tcp")}</option>
+        </select>
+      </div>
       <div className="field">
         <label className="field-label" htmlFor={addressId}>
           {t("server.address")}
@@ -1039,6 +1055,7 @@ function ServerForm({ original, onCancel, onSaved }: {
             onClick={() => {
               setAddress(cfg.defaultServer);
               setFingerprint(cfg.defaultFingerprint);
+              setTransport("auto");
             }}
           >
             {t("server.useDefault")}
