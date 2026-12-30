@@ -27,7 +27,5 @@ export default defineConfig({
   },
   worker: {
     format: "es",
-    // libopus-wasm 只在 Node 环境才动态导入它，浏览器的 Worker 不需要打包占位模块。
-    rolldownOptions: { external: ["node:module"] },
   },
 });

@@ -62,7 +62,6 @@ import { t } from "./i18n";
 import type { Cursor, CursorShape } from "./cursor";
 import type { ShortcutMode } from "./keyboard-lock";
 import { gamepads, MAX_PADS, type GamepadTarget } from "./gamepad";
-import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
 import { rivVideoMask } from "./riv";
 import type { MediaView, NativeVideoStatus, VideoRect } from "./console";
@@ -257,7 +256,7 @@ export class RemoteSession implements GamepadTarget {
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
   download: { done: number; total: number } | null = null;
   /** 兼容 SessionView 的旧状态展示；会话不再采集或更新音画同步数据。 */
-  syncStats: AvSyncStats = { skewMs: null, videoDelayMs: 0, extraMs: 0 };
+  syncStats = { videoDelayMs: 0 };
   retries = 0;
   /** 这个标签里连上过：之后重连凭证作废了（对方断开过所有控制端）就不再自动重连，见 connect */
   private connectedOnce = false;
