@@ -1060,6 +1060,7 @@ mod tests {
             server: "secondary.example.org:4433".into(),
             name: "Secondary".into(),
             fingerprint: String::new(),
+            transport: airhand_link::Transport::default(),
             remembered: None,
         };
         send_line(

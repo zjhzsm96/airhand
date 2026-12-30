@@ -73,7 +73,7 @@ pub mod udp;
 pub mod wire;
 
 #[cfg(feature = "client")]
-pub use net::{LinkConfig, ServerState};
+pub use net::{LinkConfig, ServerState, Transport};
 
 #[cfg(all(test, feature = "client"))]
 mod tests {

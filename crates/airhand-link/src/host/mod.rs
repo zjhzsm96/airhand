@@ -234,13 +234,12 @@ where
     events.server(ServerState::Connected);
     // 控制端的通道和数据报按会话交给会话；控制端连过来的直连（见 crate::direct），建不了就只走中转
     let (router, _router) = Router::start(&sig.conn);
-    let direct = sig
-        .conn
-        .as_quic()
-        .map(|conn| DirectHub::start(&sig.endpoint, &sig.punch, conn))
-        .unwrap_or_else(|| Err(anyhow!("direct paths require QUIC")))
-        .inspect_err(|e| warn!("direct paths are unavailable: {e:#}"))
-        .ok();
+    let direct = match (&sig.endpoint, &sig.punch, sig.conn.as_quic()) {
+        (Some(endpoint), Some(punch), Some(conn)) => DirectHub::start(endpoint, punch, conn)
+            .inspect_err(|e| warn!("direct paths are unavailable: {e:#}"))
+            .ok(),
+        _ => None,
+    };
 
     let mut sessions: JoinSet<u64> = JoinSet::new();
     // 每次发送都会让所有会话向控制端发送 Bye（带上这个原因）并结束

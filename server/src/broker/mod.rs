@@ -417,7 +417,11 @@ impl Broker {
                 field.truncate(end);
             }
         }
-        info!(%peer, conn_id, ?role, %name, %os, version, "client connected");
+        let transport = match &conn {
+            LinkConn::Quic(_) => "quic",
+            LinkConn::Tcp(_) => "tcp",
+        };
+        info!(%peer, conn_id, ?role, %name, %os, version, transport, "client connected");
 
         let (tx, rx) = mpsc::channel::<ServerMsg>(64);
         let (presence, snapshots) = watch::channel(DevicePresence::default());

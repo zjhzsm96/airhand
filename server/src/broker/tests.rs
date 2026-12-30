@@ -2347,8 +2347,8 @@ async fn route_policy_controls_candidate_exchange_and_dual_stack_observations() 
     let (cfg, dual) = local_relay().await;
     let (mut host, id) = register(&cfg, None).await;
     let (hub, _hub) = DirectHub::start(
-        &host.endpoint,
-        &host.punch,
+        host.endpoint.as_ref().expect("test endpoint"),
+        host.punch.as_ref().expect("test punch"),
         quic_connection(&host.conn),
     )
     .unwrap();
@@ -2499,8 +2499,8 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     let relay: SocketAddr = cfg.server.parse().unwrap();
     let (mut host, id) = register(&cfg, None).await;
     let (hub, _hub_task) = DirectHub::start(
-        &host.endpoint,
-        &host.punch,
+        host.endpoint.as_ref().expect("test endpoint"),
+        host.punch.as_ref().expect("test punch"),
         quic_connection(&host.conn),
     )
     .unwrap();
@@ -2538,7 +2538,12 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
         }
     };
     let gate = KnownGate(Identity::generate());
-    let host_endpoint = host.endpoint.local_addr().unwrap();
+    let host_endpoint = host
+        .endpoint
+        .as_ref()
+        .expect("test endpoint")
+        .local_addr()
+        .unwrap();
     let accepting = async {
         let msg = next(&mut host).await;
         let ServerMsg::Incoming { observed, .. } = msg else {
@@ -2663,7 +2668,7 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     assert!(notice_rx.len() > before);
 
     // 直连断了：被控端只往服务器发包
-    host.punch.only_to(Some(relay));
+    host.punch.as_ref().expect("test punch").only_to(Some(relay));
     wait_for(&mut direct, false, 6).await;
     // 选路通知和编码线程收到关键帧请求的顺序不固定。
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2677,7 +2682,7 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     assert_eq!(*direct.borrow(), Some(false));
 
     // 直连恢复了：过一会儿换回去
-    host.punch.only_to(None);
+    host.punch.as_ref().expect("test punch").only_to(None);
     wait_for(&mut direct, true, 15).await;
     assert!(keyframes.load(Ordering::Relaxed) >= at);
 
@@ -2688,7 +2693,7 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
         .expect("no video after returning to the direct path")
         .unwrap();
     moving.store(false, Ordering::Relaxed);
-    host.punch.only_to(Some(relay));
+    host.punch.as_ref().expect("test punch").only_to(Some(relay));
     wait_for(&mut direct, false, 6).await;
 
     stop.store(true, Ordering::Relaxed);

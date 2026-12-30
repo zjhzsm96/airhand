@@ -464,8 +464,8 @@ pub struct ConnectOptions {
 struct Live {
     conn: LinkConn,
     /// 连服务器的 endpoint：直连也从它发起（同一个 socket，见 [`crate::direct`]）
-    endpoint: Endpoint,
-    punch: direct::Punch,
+    endpoint: Option<Endpoint>,
+    punch: Option<direct::Punch>,
     /// 被控端的通道、数据报按会话交给会话
     router: Arc<Router>,
     tx: mpsc::Sender<ClientMsg>,
@@ -782,19 +782,30 @@ impl ControllerService {
         let (offers_tx, offers) = mpsc::channel(4);
         let answer = tx.clone();
         let diagnostics = direct::controller::Diagnostics::new(policy);
-        let direct = direct::controller::run(direct::controller::Session {
-            diagnostics: diagnostics.clone(),
-            endpoint: live.endpoint.clone(),
-            punch: live.punch.clone(),
-            session_id: grant.session_id,
-            observed: grant.observed,
-            paths: link.paths.clone(),
-            feed: link.feed,
-            offers,
-            answer: Box::new(move |offer| {
-                let _ = answer.send(ControllerMsg::Direct(offer));
-            }),
-        });
+        let direct_diagnostics = diagnostics.clone();
+        let endpoint = live.endpoint.clone();
+        let punch = live.punch.clone();
+        let direct_paths = link.paths.clone();
+        let direct = async move {
+            if let (Some(endpoint), Some(punch)) = (endpoint, punch) {
+                direct::controller::run(direct::controller::Session {
+                    diagnostics: direct_diagnostics,
+                    endpoint,
+                    punch,
+                    session_id: grant.session_id,
+                    observed: grant.observed,
+                    paths: direct_paths,
+                    feed: link.feed,
+                    offers,
+                    answer: Box::new(move |offer| {
+                        let _ = answer.send(ControllerMsg::Direct(offer));
+                    }),
+                })
+                .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let (mode, clipboard) = match frontend {
             Frontend::Desktop { clipboard, sync } => {
                 let enabled = Arc::new(AtomicBool::new(sync));

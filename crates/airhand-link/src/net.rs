@@ -27,9 +27,7 @@ use airhand_proto::signal::{ClientHello, ClientMsg, ServerHello};
 use airhand_proto::{ALPN, MAX_SIGNAL_MSG, Role, SIGNAL_VERSION};
 use anyhow::{Context, Result, anyhow, bail};
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{
-    ClientConfig, Endpoint, EndpointConfig, TransportConfig, VarInt,
-};
+use quinn::{ClientConfig, Endpoint, EndpointConfig, TransportConfig, VarInt};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -43,6 +41,38 @@ use crate::direct::Punch;
 use crate::link_conn::{LinkConn, LinkRecv, LinkSend};
 use crate::problem::Problem;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Quic,
+    Tcp,
+}
+
+impl Transport {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "quic" => Some(Self::Quic),
+            "tcp" => Some(Self::Tcp),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quic => "quic",
+            Self::Tcp => "tcp",
+        }
+    }
+
+    fn effective(self) -> Self {
+        std::env::var("AIRHAND_TRANSPORT")
+            .ok()
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or(self)
+    }
+}
+
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
 #[derive(Clone)]
 pub struct LinkConfig {
@@ -54,6 +84,8 @@ pub struct LinkConfig {
     pub name: String,
     /// 本机操作系统，仅用于展示
     pub os: String,
+    /// 中转传输方式；环境变量 AIRHAND_TRANSPORT 可临时覆盖
+    pub transport: Transport,
 }
 
 impl std::fmt::Debug for LinkConfig {
@@ -63,6 +95,7 @@ impl std::fmt::Debug for LinkConfig {
             .field("pinned", &self.pinned())
             .field("name", &self.name)
             .field("os", &self.os)
+            .field("transport", &self.transport)
             .finish()
     }
 }
@@ -126,7 +159,13 @@ impl LinkConfig {
             trust,
             name: name.into(),
             os: os.into(),
+            transport: Transport::Quic,
         })
+    }
+
+    pub fn with_transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
     }
 
     /// 没有配置指纹时，第一次连上时记下的指纹存进 `store`（配置了指纹时不用它）
@@ -203,9 +242,9 @@ pub struct Signal {
     /// 一次粘贴经中转最多传多少（剪贴板里的文件，见 `airhand_proto::files`）：`None` 不限
     pub file_limit: Option<u64>,
     /// 连服务器的 endpoint：直连也用它（同一个 socket，见模块说明的"直连"）
-    pub endpoint: Endpoint,
+    pub endpoint: Option<Endpoint>,
     /// 从这个 socket 发打洞包
-    pub punch: Punch,
+    pub punch: Option<Punch>,
 }
 
 /// 数据报的发送缓冲（见 [`transport_config`]），直连也一样
@@ -417,15 +456,21 @@ pub async fn connect_signal(
     first: Option<&ClientMsg>,
 ) -> std::result::Result<Signal, Problem> {
     let mismatch = Arc::new(AtomicBool::new(false));
-    handshake(cfg, role, first, mismatch.clone())
-        .await
-        .map_err(|e| {
-            if mismatch.load(Ordering::Relaxed) {
-                Problem::CertMismatch
-            } else {
-                Problem::from_error(e, |detail| Problem::ServerUnreachable { detail })
-            }
-        })
+    handshake(
+        cfg,
+        role,
+        first,
+        mismatch.clone(),
+        cfg.transport.effective(),
+    )
+    .await
+    .map_err(|e| {
+        if mismatch.load(Ordering::Relaxed) {
+            Problem::CertMismatch
+        } else {
+            Problem::from_error(e, |detail| Problem::ServerUnreachable { detail })
+        }
+    })
 }
 
 async fn handshake(
@@ -433,11 +478,29 @@ async fn handshake(
     role: Role,
     first: Option<&ClientMsg>,
     mismatch: Arc<AtomicBool>,
+    transport: Transport,
 ) -> Result<Signal> {
-    let (addrs, sni) = resolve(&cfg.server).await?;
     let expected = cfg.expected();
-    let (endpoint, punch, conn, fp) =
-        connect_any(&cfg.server, addrs.clone(), sni.clone(), expected, mismatch).await?;
+    let (endpoint, punch, conn, fp, observation) = match transport {
+        Transport::Quic => {
+            let (addrs, sni) = resolve(&cfg.server).await?;
+            let (endpoint, punch, conn, fp) =
+                connect_any(&cfg.server, addrs.clone(), sni.clone(), expected, mismatch).await?;
+            (Some(endpoint), Some(punch), conn, fp, Some((addrs, sni)))
+        }
+        Transport::Tcp => {
+            let seen = Arc::new(Seen::default());
+            let (conn, _remote_addr, fp) = crate::tcp_tls::connect_tls(&cfg.server, expected, seen)
+                .await
+                .map_err(|e| {
+                    if matches!(&e, Problem::CertMismatch) {
+                        mismatch.store(true, Ordering::Relaxed);
+                    }
+                    anyhow!(e)
+                })?;
+            (None, None, LinkConn::Tcp(Arc::new(conn)), fp, None)
+        }
+    };
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = ClientHello::new(role, cfg.name.clone(), cfg.os.clone());
     let mut out = framing::encode(&hello);
@@ -469,20 +532,22 @@ async fn handshake(
         }
         .into());
     }
-    let family = crate::direct::canonical(conn.remote_address()?).is_ipv4();
-    let other: Vec<_> = addrs
-        .into_iter()
-        .map(crate::direct::canonical)
-        .filter(|a| a.is_ipv4() != family)
-        .take(2)
-        .collect();
-    if !other.is_empty() && endpoint.local_addr().is_ok_and(|a| a.is_ipv6()) {
-        punch.set_observer(Observer {
-            other,
-            sni,
-            fp,
-            last: Default::default(),
-        });
+    if let (Some(endpoint), Some(punch), Some((addrs, sni))) = (&endpoint, &punch, observation) {
+        let family = crate::direct::canonical(conn.remote_address()?).is_ipv4();
+        let other: Vec<_> = addrs
+            .into_iter()
+            .map(crate::direct::canonical)
+            .filter(|a| a.is_ipv4() != family)
+            .take(2)
+            .collect();
+        if !other.is_empty() && endpoint.local_addr().is_ok_and(|a| a.is_ipv6()) {
+            punch.set_observer(Observer {
+                other,
+                sni,
+                fp,
+                last: Default::default(),
+            });
+        }
     }
     Ok(Signal {
         conn,
@@ -796,6 +861,20 @@ mod tests {
         // 整行日志粘贴进来：报错而不是从里面凑出 64 个"十六进制"字符
         assert!(parse_fingerprint(&format!("fingerprint: {hex}")).is_err());
         assert_eq!(format_fingerprint(&[0x3a; 32]), hex);
+    }
+
+    #[test]
+    fn transport_defaults_to_quic_and_parses_case_insensitively() {
+        assert_eq!(Transport::default(), Transport::Quic);
+        assert_eq!(Transport::parse(" TCP "), Some(Transport::Tcp));
+        assert_eq!(Transport::parse("QuIc"), Some(Transport::Quic));
+        assert_eq!(Transport::parse("udp"), None);
+        let cfg = LinkConfig::new("a:1", "", "n", "o").unwrap();
+        assert_eq!(cfg.transport, Transport::Quic);
+        assert_eq!(
+            cfg.with_transport(Transport::Tcp).transport,
+            Transport::Tcp
+        );
     }
 
     #[test]

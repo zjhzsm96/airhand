@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, LazyLock, Mutex};
 
-use airhand_link::LinkConfig;
+use airhand_link::{LinkConfig, Transport};
 use airhand_link::net::{MemoryTrust, TrustStore, format_fingerprint, parse_fingerprint};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub struct Relay {
     pub name: String,
     pub server: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub transport: Transport,
     #[serde(default)]
     pub remembered: Option<String>,
 }
@@ -42,6 +44,7 @@ impl Relay {
         self.name == other.name
             && self.server == other.server
             && self.fingerprint == other.fingerprint
+            && self.transport == other.transport
     }
 }
 
@@ -53,6 +56,13 @@ fn read(doc: &DocumentMut) -> Vec<Relay> {
     for table in tables.iter().take(MAX_RELAYS) {
         let Some(server) = table.get("server").and_then(Item::as_str) else {
             continue;
+        };
+        let transport = match table.get("transport").and_then(Item::as_str) {
+            None => Transport::Quic,
+            Some(value) => match Transport::parse(value) {
+                Some(transport) => transport,
+                None => continue,
+            },
         };
         let mut relay = Relay {
             server: server.into(),
@@ -68,6 +78,7 @@ fn read(doc: &DocumentMut) -> Vec<Relay> {
                     None => continue,
                 },
             },
+            transport,
             remembered: match table.get("remembered") {
                 None => None,
                 Some(item) => match item
@@ -143,6 +154,7 @@ fn put(doc: &mut DocumentMut, list: &[Relay]) {
         t["name"] = value(&r.name);
         t["server"] = value(&r.server);
         t["fingerprint"] = value(&r.fingerprint);
+        t["transport"] = value(r.transport.as_str());
         if let Some(fp) = &r.remembered {
             t["remembered"] = value(fp);
         }
@@ -217,7 +229,9 @@ pub fn link(
 ) -> Option<Arc<LinkConfig>> {
     let r = list.iter().find(|r| r.server == server)?;
     let (name, os) = crate::sysinfo::host_identity();
-    let link = LinkConfig::new(server, &r.fingerprint, name, os).ok()?;
+    let link = LinkConfig::new(server, &r.fingerprint, name, os)
+        .ok()?
+        .with_transport(r.transport);
     let remembered = parse_fingerprint(r.remembered.as_deref().unwrap_or("")).ok()?;
     Some(Arc::new(link.with_store(Arc::new(RelayTrust {
         memory: MemoryTrust::with(server, remembered),
@@ -249,6 +263,7 @@ server = "extra:4433"
         let list = read(&doc);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].server, "extra:4433");
+        assert_eq!(list[0].transport, Transport::Quic);
     }
 
     #[test]
@@ -258,12 +273,14 @@ server = "extra:4433"
                 name: " A ".into(),
                 server: " a:4433 ".into(),
                 fingerprint: "AB".repeat(32),
+                transport: Transport::Quic,
                 remembered: None,
             },
             Relay {
                 name: "B".into(),
                 server: "b:4433".into(),
                 fingerprint: String::new(),
+                transport: Transport::Tcp,
                 remembered: Some("ff".repeat(32)),
             },
         ];
@@ -283,6 +300,7 @@ server = "extra:4433"
         assert!(link(&list, "unknown:4433", |_, _| {}).is_none());
         assert!(link(&list, "a:4433", |_, _| {}).unwrap().pinned());
         let b = link(&list, "b:4433", |_, _| {}).unwrap();
+        assert_eq!(b.transport, Transport::Tcp);
         let airhand_link::net::Trust::FirstUse(store) = &b.trust else {
             panic!()
         };

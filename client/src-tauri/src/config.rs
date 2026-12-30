@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-use airhand_link::LinkConfig;
+use airhand_link::{LinkConfig, Transport};
 use airhand_link::net::{MemoryTrust, Trust, TrustStore, format_fingerprint, parse_fingerprint};
 use airhand_link::secure::Identity;
 use airhand_proto::signal::Reclaim;
@@ -170,6 +170,8 @@ pub struct Settings {
     pub server: String,
     /// 中转服务器证书指纹（`server_fp`），空字符串表示第一次连接时记下（见 [`FileTrust`]）。同上
     pub server_fp: String,
+    /// 中转传输方式（`transport`）：`quic` 或 `tcp`，默认 `quic`
+    pub transport: Transport,
     /// 开机自动启动（`autostart`，Windows 安装版）。macOS 上以系统设置为准，这一项只是记录（见 [`autostart_default_pending`]）
     pub autostart: bool,
     /// 界面语言（`language`）：主窗口的设置里选过的。`None`：没选过，跟随系统语言
@@ -236,6 +238,7 @@ impl Default for Settings {
         Self {
             server: DEFAULT_SERVER.to_string(),
             server_fp: DEFAULT_SERVER_FP.to_string(),
+            transport: Transport::Quic,
             autostart: true,
             language: None,
             theme: crate::theme::Theme::default(),
@@ -375,6 +378,12 @@ fn parse(text: &str) -> Result<Settings> {
     if let Some(v) = doc.get("server_fp").and_then(|v| v.as_str()) {
         s.server_fp = v.to_string();
     }
+    if let Some(v) = doc.get("transport").and_then(Item::as_str) {
+        match Transport::parse(v) {
+            Some(transport) => s.transport = transport,
+            None => warn!("config.toml: unknown transport {v:?}, using quic"),
+        }
+    }
     if let Some(v) = doc.get("autostart").and_then(|v| v.as_bool()) {
         s.autostart = v;
     }
@@ -479,13 +488,14 @@ fn parse(text: &str) -> Result<Settings> {
 /// 现在用的中转服务器设置：启动时按配置文件，之后在控制台里改了就换掉（[`set_server`]、[`apply_server`]）
 static LINK: LazyLock<watch::Sender<Arc<LinkConfig>>> = LazyLock::new(|| {
     let s = settings();
-    watch::Sender::new(new_link(&s.server, &s.server_fp))
+    watch::Sender::new(new_link(&s.server, &s.server_fp, s.transport))
 });
 
-fn new_link(server: &str, fp: &str) -> Arc<LinkConfig> {
+fn new_link(server: &str, fp: &str, transport: Transport) -> Arc<LinkConfig> {
     let (name, os) = crate::sysinfo::host_identity();
     Arc::new(
         LinkConfig::new(server, fp, name.clone(), os.clone())
+            .map(|link| link.with_transport(transport))
             .map(|l| l.with_store(Arc::new(FileTrust::default())))
             .unwrap_or_else(|e| {
                 // 指纹写错了：不能因此就不校验证书。用一个不可能对得上的指纹，连接时报"证书指纹不匹配"
@@ -495,6 +505,7 @@ fn new_link(server: &str, fp: &str) -> Arc<LinkConfig> {
                     trust: Trust::Pinned([0; 32]),
                     name,
                     os,
+                    transport,
                 }
             }),
     )
@@ -519,6 +530,8 @@ pub struct ServerChoice {
     pub server: String,
     /// 固定的证书指纹（64 位小写十六进制）；空字符串：不固定，第一次连接时记住服务器的证书（见 [`FileTrust`]）
     pub fingerprint: String,
+    #[serde(default)]
+    pub transport: Transport,
 }
 
 impl ServerChoice {
@@ -533,6 +546,7 @@ impl ServerChoice {
         Ok(Self {
             server: server.to_string(),
             fingerprint,
+            transport: Transport::Quic,
         })
     }
 
@@ -544,6 +558,7 @@ impl ServerChoice {
                 Trust::Pinned(fp) => format_fingerprint(fp),
                 Trust::FirstUse(_) => String::new(),
             },
+            transport: link.transport,
         }
     }
 }
@@ -580,6 +595,7 @@ pub struct ServerConfig {
     pub server: String,
     /// 固定的证书指纹（64 位小写十六进制），空字符串：没有固定
     pub fingerprint: String,
+    pub transport: Transport,
     /// 没有固定指纹时，第一次连上这个服务器时记住的证书指纹（还没连上过时没有）
     pub remembered: Option<String>,
     /// 编译进程序的地址和指纹（"恢复默认"用）
@@ -599,6 +615,7 @@ pub fn server_config() -> ServerConfig {
         relays: relays::current(),
         server: now.server,
         fingerprint: now.fingerprint,
+        transport: now.transport,
         remembered,
         default_server: DEFAULT_SERVER.trim().to_string(),
         default_fingerprint: default_fingerprint(),
@@ -651,7 +668,7 @@ pub fn apply_server(c: &ServerChoice) -> bool {
             pinned = !c.fingerprint.is_empty(),
             "relay server settings changed"
         );
-        *link = new_link(&c.server, &c.fingerprint);
+        *link = new_link(&c.server, &c.fingerprint, c.transport);
         true
     })
 }
@@ -674,6 +691,16 @@ fn put_server(doc: &mut DocumentMut, c: &ServerChoice) {
             server_fp_note,
         );
     }
+    if c.transport == Transport::Quic {
+        remove_setting(doc, "transport");
+    } else {
+        put_setting(
+            doc,
+            "transport",
+            toml_edit::value(c.transport.as_str()),
+            transport_note,
+        );
+    }
 }
 
 /// `server` 前面的说明（控制台里改的时候加上；模板里只有注释掉的示例）
@@ -689,6 +716,13 @@ fn server_fp_note() -> String {
     tr!(
         "# 中转服务器证书的 SHA-256 指纹，在主窗口的设置 → 服务器里修改时记下。\"\" 表示不固定：第一次连接时记住服务器的证书。删掉这一项就用编译进程序的指纹\n",
         "# SHA-256 fingerprint of the relay server certificate, saved when you change it in the main window's Settings → Server. \"\" means no fixed fingerprint: the server's certificate is remembered on the first connection. Delete this line to use the built-in fingerprint\n"
+    )
+}
+
+fn transport_note() -> String {
+    tr!(
+        "# 中转传输方式：quic（默认）或 tcp（TLS + TCP mux）\n",
+        "# Relay transport: quic (default) or tcp (TLS + TCP mux)\n"
     )
 }
 
@@ -924,6 +958,17 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     }
     if let Some(v) = old.get("server_fp").and_then(Item::as_str) {
         put_setting(&mut doc, "server_fp", toml_edit::value(v), server_fp_note);
+    }
+    if let Some(v) = old.get("transport").and_then(Item::as_str)
+        && let Some(transport) = Transport::parse(v)
+        && transport != Transport::Quic
+    {
+        put_setting(
+            &mut doc,
+            "transport",
+            toml_edit::value(transport.as_str()),
+            transport_note,
+        );
     }
     // Windows 的模板里有；macOS 的模板里没有，之前有的话（已经按默认打开过登录时自动启动）照样加上
     if let Some(on) = old.get("autostart").and_then(Item::as_bool)
@@ -2947,7 +2992,8 @@ mod tests {
         let tpl = template();
         let mut doc: DocumentMut = tpl.parse().unwrap();
         let fp = "cd".repeat(32);
-        let mine = ServerChoice::new("relay.example.net:4433", &fp).unwrap();
+        let mut mine = ServerChoice::new("relay.example.net:4433", &fp).unwrap();
+        mine.transport = Transport::Tcp;
         put_server(&mut doc, &mine);
         let text = doc.to_string();
         let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
@@ -2959,6 +3005,7 @@ mod tests {
             at(server_note().lines().next().unwrap()) < at("server = \"relay.example.net:4433\"")
         );
         assert!(at(&format!("server_fp = \"{fp}\"")) < at("[code]"));
+        assert!(at("transport = \"tcp\"") < at("[code]"));
         for line in tpl.lines().filter(|l| !l.is_empty()) {
             assert!(text.contains(line), "少了 {line:?}");
         }
@@ -2966,6 +3013,13 @@ mod tests {
         assert_eq!(
             (s.server.as_str(), s.server_fp.as_str()),
             ("relay.example.net:4433", fp.as_str())
+        );
+        assert_eq!(s.transport, Transport::Tcp);
+        assert_eq!(
+            parse(&regenerate(Some(&text)).unwrap().to_string())
+                .unwrap()
+                .transport,
+            Transport::Tcp
         );
 
         // 再改：只改值，说明只有一份。不固定指纹也要写上（编译进程序的可能有指纹）
