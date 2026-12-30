@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import {
-  forgetDevice, openSession, renameDevice, resetDraft, restoreDevice, setAutoHostMute, setAutoPrivacy,
+  forgetDevice, openSession, renameDevice, resetDraft, restoreDevice, setAutoPrivacy,
 } from "../lib/actions";
 import { api, type DevicePresence, type SavedDevice } from "../lib/api";
 import { bestCodec } from "../lib/codec";
@@ -14,7 +14,7 @@ import { ToggleRow } from "./SettingsView";
 import devicesIllustration from "./devices.svg";
 import {
   IconAndroid, IconApple, IconAppWindow, IconExtension, IconEye, IconHistory, IconLayers, IconLinux, IconMonitor,
-  IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTrash, IconVolumeOff, IconWindows,
+  IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTrash, IconWindows,
 } from "./Icons";
 
 const DEVICE_ICONS = {
@@ -156,8 +156,6 @@ function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onF
   };
   const platform = session?.hostPlatform ?? devicePlatform(device.os);
   const windowsOrMac = platform === "windows" || platform === "mac";
-  // 有些 Linux 发行版的名称识别不出来。实际请求要等对方报告支持静音。
-  const isComputer = platform !== "android" && platform !== "ios";
   const Icon = DEVICE_ICONS[platform];
   const preset = device.quality && matchPreset(device.quality);
   const status = session
@@ -179,11 +177,6 @@ function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onF
       {!session && windowsOrMac && device.autoPrivacy && (
         <span className="device-pref-icon" title={t("devices.autoPrivacy")}>
           <IconShield size={14} /><span className="visually-hidden">{t("devices.autoPrivacy")}</span>
-        </span>
-      )}
-      {!session && isComputer && device.autoHostMute && (
-        <span className="device-pref-icon" title={t("devices.autoHostMute")}>
-          <IconVolumeOff size={14} /><span className="visually-hidden">{t("devices.autoHostMute")}</span>
         </span>
       )}
       <span>{code}</span>
@@ -267,21 +260,13 @@ function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onF
               </button>
             )}
           </div>
-          {isComputer && (
+          {windowsOrMac && (
             <div className="device-preferences">
-              {windowsOrMac && (
-                <ToggleRow
-                  title={t("devices.autoPrivacy")}
-                  desc={t("devices.autoPrivacyHint")}
-                  checked={device.autoPrivacy === true}
-                  onChange={(on) => setAutoPrivacy(device, on)}
-                />
-              )}
               <ToggleRow
-                title={t("devices.autoHostMute")}
-                desc={t("devices.autoHostMuteHint")}
-                checked={device.autoHostMute === true}
-                onChange={(on) => setAutoHostMute(device, on)}
+                title={t("devices.autoPrivacy")}
+                desc={t("devices.autoPrivacyHint")}
+                checked={device.autoPrivacy === true}
+                onChange={(on) => setAutoPrivacy(device, on)}
               />
             </div>
           )}

@@ -1,6 +1,6 @@
 // 设置：齿轮按钮打开，占满窗口（不是弹出层），左边是各部分，右边是内容。Esc 或"返回"回到原来的页面。
 //
-// * 通用：外观、全屏悬浮条位置、连接时播放远程声音、语言、本机名称；
+// * 通用：外观、全屏悬浮条位置、语言、本机名称；
 // * 本机（桌面版）：被控端的选项（开机自动启动、结束远程后锁屏等）、控制码和配对码的更换、忘掉配对过的设备。
 //   以前这些都在托盘菜单里；
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
@@ -233,8 +233,6 @@ function CopyButton({ text }: { text: string }) {
 function GeneralPage() {
   const t = useT();
   const app = useStore((s) => s.app);
-  const playRemoteSound = useStore((s) => s.playRemoteSound);
-  const soundSaveFailed = useStore((s) => s.soundSaveFailed);
   const web = api.kind === "web";
   return (
     <>
@@ -249,12 +247,6 @@ function GeneralPage() {
         <Row title={t("toolbar.position")} desc={t("toolbar.hint")}>
           <ToolbarPositionPicker />
         </Row>
-        <ToggleRow
-          title={t("settings.playRemoteSound")}
-          desc={soundSaveFailed ? <span role="alert">{t("settings.soundSaveFailed")}</span> : t("settings.playRemoteSoundHint")}
-          checked={playRemoteSound}
-          onChange={store.setPlayRemoteSound}
-        />
         <Row title="Language / 语言">
           <LangSwitch />
         </Row>

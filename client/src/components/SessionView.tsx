@@ -33,8 +33,6 @@ import {
   IconFit,
   IconGamepad,
   IconKeyboard,
-  IconMic,
-  IconMicOff,
   IconMonitor,
   IconExtension,
   IconMouse,
@@ -45,8 +43,6 @@ import {
   IconShield,
   IconShieldOff,
   IconSliders,
-  IconVolume,
-  IconVolumeOff,
   IconWarn,
 } from "./Icons";
 import { Popover } from "./Popover";
@@ -134,8 +130,6 @@ type Menu =
   | "display"
   | "virtualDisplay"
   | "clipboard"
-  | "audio"
-  | "mic"
   | "camera"
   | "privacy"
   | "gamepad"
@@ -145,7 +139,6 @@ type Menu =
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
 
 export function SessionView({ s }: { s: RemoteSession }) {
-  const hostMuteId = useId();
   // 订阅语言切换（文案直接用导入的 t）
   useT();
   useSession(s);
@@ -590,70 +583,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </Dropdown>
             )}
           </div>}
-          {!s.application && <div className="menu-anchor">
-            <button
-              className="tb-btn icon" aria-expanded={menu === "audio"}
-              title={s.audioEnabled ? t("session.sound") : t("session.soundMuted")}
-              aria-label={s.audioEnabled ? t("session.sound") : t("session.soundMuted")}
-              onClick={() => toggleMenu("audio")}
-            >
-              {s.audioEnabled ? <IconVolume size={17} /> : <IconVolumeOff size={17} />}
-              {(s.audioEnabled && s.audioError !== null) || s.hostMuteFailed ? (
-                <span className="tb-dot warn" />
-              ) : (
-                s.audioEnabled && s.avSync && <span className="tb-dot" />
-              )}
-            </button>
-            {menu === "audio" && (
-              <Dropdown onClose={closeMenu} className="audio-menu">
-                <label className="dd-item toggle">
-                  <span>
-                    {t("session.playSound")}
-                    <span className="muted small block">{audioHint(s)}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.audioEnabled}
-                    onChange={(e) => s.setAudioEnabled(e.target.checked)}
-                  />
-                </label>
-                {s.hostMute !== null && (
-                  <label className="dd-item toggle" htmlFor={hostMuteId}>
-                    <span>
-                      <span id={`${hostMuteId}-label`}>{t("session.hostMute")}</span>
-                      <span id={`${hostMuteId}-hint`} className="muted small block" aria-live="polite">
-                        {t(s.hostMuteFailed ? "audio.hostMuteFailed" : "audio.hostMuteHint")}
-                      </span>
-                    </span>
-                    <input
-                      id={hostMuteId}
-                      aria-labelledby={`${hostMuteId}-label`}
-                      aria-describedby={`${hostMuteId}-hint`}
-                      type="checkbox"
-                      className="switch"
-                      checked={s.hostMute}
-                      onChange={(e) => s.setHostMute(e.target.checked)}
-                    />
-                  </label>
-                )}
-                <label className={`dd-item toggle ${s.audioEnabled ? "" : "disabled"}`}>
-                  <span>
-                    {t("session.avSync")}
-                    <span className="muted small block">{t("session.avSyncHint")}</span>
-                    <span className="muted small block">{syncHint(s)}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.avSync}
-                    disabled={!s.audioEnabled}
-                    onChange={(e) => s.setAvSync(e.target.checked)}
-                  />
-                </label>
-              </Dropdown>
-            )}
-          </div>}
           {live && (canSendCamera || canOutputScreen) && (
             <div className="menu-anchor">
               <button type="button" className={`tb-btn icon ${videoOn ? "on" : ""}`}
@@ -666,36 +595,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 <Dropdown onClose={closeMenu} className="audio-menu">
                   {canSendCamera && <CameraSwitch s={s} output={false} />}
                   {canOutputScreen && <CameraSwitch s={s} output />}
-                </Dropdown>
-              )}
-            </div>
-          )}
-          {s.micState !== null && s.micState !== "unsupported" && (
-            // 支持麦克风转发时才显示，Windows 缺驱动时也能打开开关触发安装
-            <div className="menu-anchor">
-              <button
-                className="tb-btn icon" aria-expanded={menu === "mic"}
-                title={s.micLive ? t("session.micOn") : t("session.mic")}
-                aria-label={s.micLive ? t("session.micOn") : t("session.mic")}
-                onClick={() => toggleMenu("mic")}
-              >
-                {s.micEnabled ? <IconMic size={17} /> : <IconMicOff size={17} />}
-                {micProblem(s) ? <span className="tb-dot warn" /> : s.micLive && <span className="tb-dot" />}
-              </button>
-              {menu === "mic" && (
-                <Dropdown onClose={closeMenu} className="audio-menu">
-                  <label className="dd-item toggle">
-                    <span>
-                      {t("mic.send")}
-                      <span className="muted small block">{micHint(s)}</span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      className="switch"
-                      checked={s.micEnabled}
-                      onChange={(e) => s.setMicEnabled(e.target.checked)}
-                    />
-                  </label>
                 </Dropdown>
               )}
             </div>
@@ -998,14 +897,7 @@ function ScaleMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   );
 }
 
-function audioHint(s: RemoteSession): string {
-  if (!s.audioEnabled) return t("audio.muted");
-  if (s.audioError !== null) return t("notice.audioFailed", { detail: s.audioError });
-  const st = s.audio.stats;
-  return st ? t("audio.jitter", { ms: Math.round(st.targetMs) }) : t("audio.remote");
-}
-
-/** 麦克风打开了、但声音没发过去（本机采集不了，或者对方现在接不了） */
+/** 本机摄像头或屏幕输出的开关与状态提示 */
 function CameraSwitch({ s, output }: { s: RemoteSession; output: boolean }) {
   const id = useId();
   const state = output ? s.screenState : s.cameraState;
@@ -1033,36 +925,6 @@ function CameraSwitch({ s, output }: { s: RemoteSession; output: boolean }) {
         onChange={(e) => output ? s.setScreenEnabled(e.target.checked) : s.setCameraEnabled(e.target.checked)} />
     </label>
   );
-}
-
-function micProblem(s: RemoteSession): boolean {
-  return s.micError !== null || (s.micEnabled && s.micState !== "ready");
-}
-
-function micHint(s: RemoteSession): string {
-  if (s.micError !== null) return t(`mic.local.${s.micError}` as const);
-  const device = "Airhand Microphone";
-  switch (s.micState) {
-    case "noDriver":
-      return t("mic.noDriver");
-    case "preparing":
-      return t("mic.preparing");
-    // 旧版本的 Windows 被控端（用 Steam Streaming Microphone）才会说的
-    case "noDevice":
-      return t("mic.noDevice");
-    case "steamMissing":
-      return t("mic.steamMissing");
-    case "setupFailed":
-      return t("mic.setupFailed", { detail: s.micDetail ?? "—" });
-    case "busy":
-      return t("mic.busy");
-    case "failed":
-      return t("mic.failed", { device, detail: s.micDetail ?? "—" });
-    default: {
-      const hint = t(s.micLive ? "mic.live" : "mic.ready", { device });
-      return s.hostPlatform === "mac" ? `${hint} ${t("mic.macPermission")}` : hint;
-    }
-  }
 }
 
 function ExtensionStatus({ s }: { s: RemoteSession }) {
@@ -1106,17 +968,6 @@ function privacyHint(s: RemoteSession): string {
       if (s.privacyWarning) return t("privacy.notStarted");
       return t(mac ? "privacy.offMac" : "privacy.off");
   }
-}
-
-function syncHint(s: RemoteSession): string {
-  if (!s.audioEnabled) return t("sync.needSound");
-  const { skewMs, videoDelayMs, extraMs } = s.syncStats;
-  if (skewMs === null) return t("sync.waiting");
-  const skew = Math.round(skewMs);
-  if (!s.avSync) return skew >= 0 ? t("sync.audioLate", { ms: skew }) : t("sync.videoLate", { ms: -skew });
-  const before = skew >= 0 ? t("sync.wasAudioLate", { ms: skew }) : t("sync.wasVideoLate", { ms: -skew });
-  if (extraMs > 0) return t("sync.audioDelayed", { ms: Math.round(extraMs), before });
-  return t("sync.videoDelayed", { ms: Math.round(videoDelayMs), before });
 }
 
 /** 全屏时切换到其它连接（标签栏藏起来了），仍然保持全屏 */
