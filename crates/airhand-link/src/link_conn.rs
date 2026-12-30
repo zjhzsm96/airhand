@@ -103,7 +103,7 @@ impl LinkConn {
     pub fn datagram_send_buffer_space(&self) -> io::Result<usize> {
         match self {
             Self::Quic(conn) => Ok(conn.datagram_send_buffer_space()),
-            Self::Tcp(_) => Err(unsupported("datagram_send_buffer_space")),
+            Self::Tcp(_) => Ok(64 * 1024),
         }
     }
 
@@ -199,7 +199,7 @@ impl LinkSend {
     pub fn set_priority(&self, priority: i32) -> Result<(), LinkSendError> {
         match self {
             Self::Quic(send) => send.set_priority(priority)?,
-            Self::Tcp(_) => return Err(unsupported("set_priority").into()),
+            Self::Tcp(_) => {}
         }
         Ok(())
     }
@@ -374,4 +374,43 @@ fn unsupported(operation: &'static str) -> io::Error {
         io::ErrorKind::Unsupported,
         format!("{operation} is not supported by the TCP transport"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tcp_mux::TcpMuxConnection;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    async fn tcp_pair() -> (Arc<TcpMuxConnection>, Arc<TcpMuxConnection>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepting = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client = Arc::new(TcpMuxConnection::connect(addr).await.unwrap());
+        let server = Arc::new(TcpMuxConnection::from_stream(accepting.await.unwrap()));
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn tcp_send_priority_is_ignored_and_stream_still_works() {
+        let (client, server) = tcp_pair().await;
+        let mut send = LinkSend::Tcp(client.open_uni().await.unwrap());
+        send.set_priority(3).unwrap();
+        send.write_all(b"payload").await.unwrap();
+        send.finish().unwrap();
+
+        let mut recv = server.accept_uni().await.unwrap();
+        let mut payload = [0; 7];
+        recv.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"payload");
+    }
+
+    #[tokio::test]
+    async fn tcp_datagram_send_buffer_space_is_available() {
+        let (client, _server) = tcp_pair().await;
+        let conn = LinkConn::Tcp(client);
+
+        assert_eq!(conn.datagram_send_buffer_space().unwrap(), 64 * 1024);
+    }
 }
